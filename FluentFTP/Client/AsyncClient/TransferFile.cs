@@ -88,6 +88,8 @@ namespace FluentFTP {
 			var ftpFxpSession = await OpenPassiveFXPConnectionAsync(remoteClient, progress != null, token);
 
 			if (ftpFxpSession != null) {
+				using var replyCancellation = CancellationTokenSource.CreateLinkedTokenSource(token);
+				Task<FtpReply[]> replies = null;
 
 				try {
 
@@ -182,46 +184,44 @@ namespace FluentFTP {
 					var transferStarted = DateTime.Now;
 					long lastSize = 0;
 
+					replies = Task.WhenAll(
+						ftpFxpSession.SourceServer.GetTransferReplyAsync(null, replyCancellation.Token),
+						ftpFxpSession.TargetServer.GetTransferReplyAsync(null, replyCancellation.Token));
 
-					var sourceFXPTransferReply = ftpFxpSession.SourceServer.GetReply(token);
-					var destinationFXPTransferReply = ftpFxpSession.TargetServer.GetReply(token);
-
-					// while the transfer is not complete
-					while (!sourceFXPTransferReply.IsCompleted || !destinationFXPTransferReply.IsCompleted) {
-
-						// send progress reports every 1 second
-						if (ftpFxpSession.ProgressServer != null) {
-
-							// send progress reports
-							if (progress != null && fileSize != -1) {
-								offset = await ftpFxpSession.ProgressServer.GetFileSize(remotePath, -1, token);
-
-								if (offset != -1 && lastSize <= offset) {
-									long bytesProcessed = offset - lastSize;
-									lastSize = offset;
-									ReportProgress(progress, fileSize, offset, bytesProcessed, DateTime.Now - transferStarted, sourcePath, remotePath, metaProgress);
-								}
-							}
+					while (!replies.IsCompleted && ftpFxpSession.ProgressServer != null && fileSize != -1) {
+						offset = await ftpFxpSession.ProgressServer.GetFileSize(remotePath, -1, token);
+						if (offset != -1 && lastSize <= offset) {
+							long bytesProcessed = offset - lastSize;
+							lastSize = offset;
+							ReportProgress(progress, fileSize, offset, bytesProcessed, DateTime.Now - transferStarted, sourcePath, remotePath, metaProgress);
 						}
-
 						await Task.Delay(Config.FXPProgressInterval, token);
 					}
 
+					var results = await replies;
+					if (!results[0].Success || !results[1].Success) {
+						return false;
+					}
 					LogWithPrefix(FtpTraceLevel.Info, $"FXP transfer of file {sourcePath} has completed");
-
-					await Noop(true, token);
-					await remoteClient.Noop(true, token);
-
-					ftpFxpSession.Dispose();
-
 					return true;
-
 				}
-
-				// Fix: catch all exceptions and dispose off the FTP clients if one occurs
 				catch {
-					ftpFxpSession.Dispose();
+					// A progress callback can fail while both readers hold their client semaphores.
+					if (replies != null) {
+						replyCancellation.Cancel();
+						try {
+							await replies;
+						}
+						catch {
+							// Preserve the original exception.
+						}
+					}
+					await ftpFxpSession.SourceServer.AbandonTransferAsync(null);
+					await ftpFxpSession.TargetServer.AbandonTransferAsync(null);
 					throw;
+				}
+				finally {
+					ftpFxpSession.Dispose();
 				}
 			}
 			else {

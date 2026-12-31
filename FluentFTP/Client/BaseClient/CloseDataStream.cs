@@ -22,18 +22,23 @@ namespace FluentFTP.Client.BaseClient {
 			}
 
 			try {
-				if (IsConnected) {
-					// Because the data connection was closed, if the command that required the data
-					// connection was not successful then there will be no reply from the server,
-					// however if the command was successful the server will send a reply .
-					if (stream.CommandStatus.Type == FtpResponseType.PositivePreliminary) {
-						if (!(reply = ((IInternalFtpClient)this).GetReplyInternal(LastCommandExecuted)).Success) {
-							throw new FtpCommandException(reply);
-						}
+				// Listings and low-level streams must collect the same pending
+				// keepalives as high-level transfers, including during disposal.
+				if (!IsConnected) {
+					AbandonTransfer(stream);
+				}
+				else if (stream.CommandStatus.Type == FtpResponseType.PositivePreliminary) {
+					reply = GetTransferReply(stream);
+					if (!reply.Success) {
+						throw new FtpCommandException(reply);
 					}
 				}
+				else {
+					stream.Dispose();
+				}
 			}
-			catch (TimeoutException ex) {
+			catch (Exception ex) when (ex.IsSocketTimeout()) {
+				// #1690: without queued keepalives, tolerate a missing listing reply.
 				((IInternalFtpClient)this).LogStatus(FtpTraceLevel.Verbose, "Timeout on data stream close", ex, true);
 			}
 			finally {
@@ -63,18 +68,27 @@ namespace FluentFTP.Client.BaseClient {
 			}
 
 			try {
-				if (IsConnected) {
-					// Because the data connection was closed, if the command that required the data
-					// connection was not successful then there will be no reply from the server,
-					// however if the command was successful the server will send a reply .
-					if (stream.CommandStatus.Type == FtpResponseType.PositivePreliminary) {
-						if (!(reply = await ((IInternalFtpClient)this).GetReplyInternal(token, LastCommandExecuted)).Success) {
-							throw new FtpCommandException(reply);
-						}
+				// Listings and low-level streams must collect the same pending
+				// keepalives as high-level transfers, including during disposal.
+				if (!IsConnected) {
+					await AbandonTransferAsync(stream);
+				}
+				else if (stream.CommandStatus.Type == FtpResponseType.PositivePreliminary) {
+					reply = await GetTransferReplyAsync(stream, token);
+					if (!reply.Success) {
+						throw new FtpCommandException(reply);
 					}
 				}
+				else {
+					await stream.DisposeAsync(token);
+				}
 			}
-			catch (TimeoutException ex) {
+			catch (OperationCanceledException) {
+				await AbandonTransferAsync(stream);
+				throw;
+			}
+			catch (Exception ex) when (ex.IsSocketTimeout()) {
+				// #1690: without queued keepalives, tolerate a missing listing reply.
 				((IInternalFtpClient)this).LogStatus(FtpTraceLevel.Verbose, "Timeout on data stream close", ex, true);
 			}
 			finally {
