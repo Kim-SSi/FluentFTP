@@ -51,9 +51,26 @@ namespace FluentFTP {
 				}
 			}
 
+			var wasOpeningDataStream = OpeningDataStream;
 			try {
+				// Keep idle TYPE commands out of both SIZE checks and the subsequent APPE.
+				// Active keepalives can still run during the transfer.
+				if (Config.Noop && Config.UploadDataType == FtpDataType.Binary) {
+					await m_daemonSemaphore.WaitAsync(token);
+					OpeningDataStream = true;
+					m_daemonSemaphore.Release();
+				}
+
+				// An ASCII SIZE can differ from the prefix length of a binary upload.
+				if (Config.UploadDataType == FtpDataType.Binary &&
+					existsMode is FtpRemoteExists.Resume or FtpRemoteExists.ResumeNoCheck or FtpRemoteExists.AddToEnd or FtpRemoteExists.AddToEndNoCheck) {
+					await SetDataTypeAsync(FtpDataType.Binary, token);
+				}
+
 				long localPosition = 0, remotePosition = 0, remoteFileLen = -1;
-				bool canResume = true;
+				// An aborted in-place STOR can leave the old file intact. Its size
+				// cannot establish how many bytes of this upload were retained.
+				bool canResume = existsMode != FtpRemoteExists.OverwriteInPlace;
 
 				// check if the file exists, and skip, overwrite or append
 				if (existsMode == FtpRemoteExists.NoCheck || existsMode == FtpRemoteExists.OverwriteInPlace) {
@@ -344,6 +361,9 @@ namespace FluentFTP {
 
 				// catch errors during upload
 				throw new FtpException("Error while uploading the file to the server. See InnerException for more info.", ex1);
+			}
+			finally {
+				OpeningDataStream = wasOpeningDataStream;
 			}
 		}
 

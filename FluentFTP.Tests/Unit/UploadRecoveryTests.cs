@@ -19,11 +19,21 @@ namespace FluentFTP.Tests.Unit {
 		[InlineData(true, FtpRemoteExists.ResumeNoCheck, 2)]
 		[InlineData(false, FtpRemoteExists.AddToEndNoCheck, 2)]
 		[InlineData(true, FtpRemoteExists.AddToEndNoCheck, 2)]
+		[InlineData(false, FtpRemoteExists.Resume, 2)]
+		[InlineData(true, FtpRemoteExists.Resume, 2)]
+		[InlineData(false, FtpRemoteExists.AddToEnd, 2)]
+		[InlineData(true, FtpRemoteExists.AddToEnd, 2)]
 		public async Task AppendsOnlyMissingBytesAfterReset(bool asynchronous, FtpRemoteExists mode, int saved) {
 			var prefix = mode == FtpRemoteExists.NoCheck ? Array.Empty<byte>() : Payload[..3];
-			var expected = mode == FtpRemoteExists.AddToEndNoCheck ? prefix.Concat(Payload).ToArray() : Payload;
+			var expected = mode is FtpRemoteExists.AddToEndNoCheck or FtpRemoteExists.AddToEnd ? prefix.Concat(Payload).ToArray() : Payload;
 			await CheckRecovery(asynchronous, mode, prefix, saved, prefix.Length + saved, expected);
 		}
+
+		[Theory]
+		[InlineData(false)]
+		[InlineData(true)]
+		public Task AbortedInPlaceOverwriteDoesNotAppendToOldFile(bool asynchronous) =>
+			CheckRecovery(asynchronous, FtpRemoteExists.OverwriteInPlace, new byte[] { 9, 8, 7 }, 0, 3, null);
 
 		[Theory]
 		[InlineData(false, null)]
@@ -64,6 +74,7 @@ namespace FluentFTP.Tests.Unit {
 			int sizeQueries = 0;
 			var options = new TestOptions {
 				SizeResponse = prefix.Length,
+				AsciiSizeResponse = "213 4",
 				OnSize = () => sizeQueries++,
 				OnUploadData = async (command, data, socket, token) => {
 					commands.Add(command);
@@ -90,6 +101,11 @@ namespace FluentFTP.Tests.Unit {
 				}
 			};
 			await RunTest(asynchronous, options, async (client, _, token) => {
+				// Start in ASCII mode, where SIZE reports a different prefix length.
+				if (prefix.Length > 0) {
+					if (client is AsyncFtpClient asyncClient) await asyncClient.Execute("TYPE A", token);
+					else ((FtpClient)client).Execute("TYPE A");
+				}
 				client.Config.TransferChunkSize = 4;
 				if (ascii) client.Config.UploadDataType = FtpDataType.ASCII;
 				using var source = seekable ? new MemoryStream(Payload) : new NonSeekableSource();
@@ -104,10 +120,17 @@ namespace FluentFTP.Tests.Unit {
 					Assert.Equal(Payload.Length, progress.Last.TransferredBytes);
 				}
 			});
-			Assert.Equal(prefix.Length == 0 ? "STOR /file" : "APPE /file", commands[0]);
+			bool inPlace = mode == FtpRemoteExists.OverwriteInPlace;
+			Assert.Equal(prefix.Length == 0 || inPlace ? "STOR /file" : "APPE /file", commands[0]);
+			if (inPlace) Assert.Equal(prefix, stored.ToArray());
 			Assert.Equal(expected != null || resets == 2 ? 2 : 1, commands.Count);
 			if (commands.Count == 2) Assert.Equal("APPE /file", commands[1]);
-			Assert.Equal(ascii || !seekable ? 0 : prefix.Length == 0 ? 1 : 2, sizeQueries);
+			int initialQueries = mode switch {
+				FtpRemoteExists.NoCheck or FtpRemoteExists.OverwriteInPlace => 0,
+				FtpRemoteExists.Resume or FtpRemoteExists.AddToEnd => 2,
+				_ => 1
+			};
+			Assert.Equal(initialQueries + (ascii || !seekable || inPlace ? 0 : 1), sizeQueries);
 			if (expected != null) Assert.Equal(expected, stored.ToArray());
 		}
 
