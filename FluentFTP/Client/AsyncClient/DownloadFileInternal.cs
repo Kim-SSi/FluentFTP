@@ -103,7 +103,7 @@ namespace FluentFTP {
 				var transferStarted = DateTime.Now;
 				var sw = new Stopwatch();
 
-				var earlySuccess = false;
+				long lastResume = -1;
 				bool reading = true;
 
 				// Fix #554: ability to download zero-byte files
@@ -169,21 +169,17 @@ namespace FluentFTP {
 							break;
 						}
 						// zero return value (with no Exception) indicates EOS; so we should fail here and attempt to resume
-						throw new IOException($"Unexpected EOF for remote file {remotePath} [{offset}/{fileLen} bytes read]");
+						throw new EndOfStreamException($"Unexpected EOF for remote file {remotePath} [{offset}/{fileLen} bytes read]");
 					}
 					catch (IOException ex) {
 						LogWithPrefix(FtpTraceLevel.Verbose, "IOException in DownloadFileInternal", ex);
 
-						FtpReply exStatus = await GetTransferReplyAsync((FtpDataStream)downStream, token, LastCommandExecuted + ", after IOException");
-						// A server completion cannot confirm a failed local write.
-						if (!reading) {
+						var reply = await GetTransferReplyAsync((FtpDataStream)downStream, token, allowMissing: true);
+						// After a clean EOF and a positive completion, retrying an overstated SIZE can append the file twice.
+						if (!reading || ex.IsSocketTimeout() || lastResume == offset || (ex is EndOfStreamException && reply.Success)) {
 							throw;
 						}
-						if (exStatus.Code == "226") {
-							earlySuccess = true;
-							sw.Stop();
-							break;
-						}
+						lastResume = offset;
 
 						// resume if server disconnected midway, or throw if there is an exception doing that as well
 						var resumeResult = await ResumeDownloadAsync(remotePath, downStream, offset, ex, token);
@@ -196,15 +192,9 @@ namespace FluentFTP {
 						}
 					}
 					catch (TimeoutException) {
-						// fix: attempting to download data after we reached the end of the stream
-						// often throws a timeout exception, so we silently absorb that here
-						if (offset >= fileLen && !readToEnd) {
-							break;
-						}
-						else {
-							sw.Stop();
-							throw;
-						}
+						await CloseFailedTransferAsync((FtpDataStream)downStream, token, throwOnFailure: false);
+						token.ThrowIfCancellationRequested();
+						throw;
 					}
 				}
 
@@ -228,10 +218,6 @@ namespace FluentFTP {
 				if (disposeOutStream) {
 					outStream?.Dispose();
 					disposeOutStream = false;
-				}
-
-				if (earlySuccess) {
-					return true;
 				}
 
 				// A partial download can trigger 426 or no reply. A stop at SIZE is a full download.
