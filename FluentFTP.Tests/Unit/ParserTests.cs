@@ -212,8 +212,18 @@ namespace FluentFTP.Tests.Unit {
 
 		[Fact]
 		public void Unix() {
+			// A yearless listing can refer to the previous year in January.
+			var yesterday = DateTime.Today.AddDays(-1);
+			var modified = new DateTime(yesterday.Year, yesterday.Month, yesterday.Day, 16, 26, 0);
+
 			var parser = new FtpListParser(new FtpClient());
 			parser.Init(FtpOperatingSystem.Unix);
+			var listing = FormattableString.Invariant($"drwxr-xr-x 133 user1  user1     4096 {modified:MMM dd HH:mm} sys.6460");
+			var entry = parser.ParseSingleLine("/", listing, new List<FtpCapability>(), false);
+			Assert.NotNull(entry);
+			Assert.Equal(modified, entry.Modified);
+			Assert.Equal(modified.Kind, entry.Modified.Kind);
+			Assert.Equal(new FtpListItem("sys.6460", 4096, FtpObjectType.Directory, modified).ToString(), entry.ToString());
 
 			var sample = new[] {
 
@@ -223,7 +233,6 @@ namespace FluentFTP.Tests.Unit {
 				"lrwxrwxrwx   1 user1  user1      9 Sep 27  2011 data.0000 -> data.6460",
 				"drwxr-xr-x  10 user1  user1      512 Jun 29  2012 data.6460",
 				"lrwxrwxrwx   1 user1 user1       8 Sep 27  2011 sys.0000 -> sys.6460",
-				"drwxr-xr-x 133 user1  user1     4096 Jun 25 16:26 sys.6460",
 				"dr-xr-xr-x   2 root     other        512 Apr  8  1994 File001.xml dir",
 				"dr-xr-xr-x   2 root                  512 Apr  8  1994 File003.xml dir",
 				"-------r--         326  1391972  1392298 Nov 22  1995 File-3.txt file",
@@ -258,7 +267,6 @@ namespace FluentFTP.Tests.Unit {
 				new FtpListItem("data.0000", 9, FtpObjectType.Link, new DateTime(2011, 9, 27, 0, 0, 0, 0)),
 				new FtpListItem("data.6460", 512, FtpObjectType.Directory, new DateTime(2012, 6, 29, 0, 0, 0, 0)),
 				new FtpListItem("sys.0000", 8, FtpObjectType.Link, new DateTime(2011, 9, 27, 0, 0, 0, 0)),
-				new FtpListItem("sys.6460", 4096, FtpObjectType.Directory, new DateTime(DateTime.UtcNow.Year, 6, 25, 16, 26, 0, 0)),
 				new FtpListItem("File001.xml dir", 512, FtpObjectType.Directory, new DateTime(1994, 4, 8, 0, 0, 0, 0)),
 				new FtpListItem("File003.xml dir", 512, FtpObjectType.Directory, new DateTime(1994, 4, 8, 0, 0, 0, 0)),
 				new FtpListItem("File-3.txt file", 1392298, FtpObjectType.File, new DateTime(1995, 11, 22, 0, 0, 0, 0)),
