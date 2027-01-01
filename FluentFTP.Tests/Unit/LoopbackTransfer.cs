@@ -59,6 +59,7 @@ namespace FluentFTP.Tests.Unit {
 			public bool CloseOnNoop { get; set; }
 			public Action? OnSize { get; set; }
 			public Func<long, StreamWriter, Task>? OnRest { get; set; }
+			public Func<string, NetworkStream, Socket, CancellationToken, Task>? OnUploadData { get; set; }
 			public Func<NetworkStream, Socket, StreamReader, StreamWriter, CancellationToken, Task>? OnDownloadData { get; set; }
 			public Func<StreamWriter, StreamReader, CancellationToken, Task>? OnAfterData { get; set; }
 			public Func<StreamWriter, CancellationToken, Task>? OnNoop { get; set; }
@@ -204,6 +205,7 @@ namespace FluentFTP.Tests.Unit {
 						await writer.WriteLineAsync($"229 Entering Extended Passive Mode (|||{Port(passive)}|)");
 						break;
 					case "NLST":
+					case "APPE":
 					case "STOR":
 					case "RETR":
 						await writer.WriteLineAsync("150 Opening data connection");
@@ -234,7 +236,10 @@ namespace FluentFTP.Tests.Unit {
 								Assert.Null(await ReadCommand());
 								return;
 							}
-							if (options.OnDownloadData != null) {
+							if (options.OnUploadData != null) {
+								await options.OnUploadData(command, data, socket, token);
+							}
+							else if (options.OnDownloadData != null) {
 								await options.OnDownloadData(data, socket, reader, writer, token);
 								ready.Set();
 							}
@@ -243,7 +248,7 @@ namespace FluentFTP.Tests.Unit {
 									Assert.Equal(options.KeepaliveCommand, await reader.ReadLineAsync().WaitAsync(token));
 								}
 								ready.Set();
-								if (command.StartsWith("STOR", StringComparison.Ordinal)) {
+								if (command.StartsWith("STOR", StringComparison.Ordinal) || command.StartsWith("APPE", StringComparison.Ordinal)) {
 									using var received = new MemoryStream();
 									await data.CopyToAsync(received, token);
 									Assert.Equal(options.ExpectedUpload ?? Payload, received.ToArray());

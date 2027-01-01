@@ -53,6 +53,7 @@ namespace FluentFTP {
 
 			try {
 				long localPosition = 0, remotePosition = 0, remoteFileLen = -1;
+				bool canResume = true;
 
 				// check if the file exists, and skip, overwrite or append
 				if (existsMode == FtpRemoteExists.NoCheck || existsMode == FtpRemoteExists.OverwriteInPlace) {
@@ -60,7 +61,9 @@ namespace FluentFTP {
 				else if (existsMode is FtpRemoteExists.ResumeNoCheck or FtpRemoteExists.AddToEndNoCheck) {
 
 					// start from the end of the remote file, or if failed to read the length then start from the beginning
-					remoteFileLen = remotePosition = GetFileSize(remotePath, 0);
+					remoteFileLen = GetFileSize(remotePath);
+					canResume = remoteFileLen >= 0;
+					remoteFileLen = remotePosition = Math.Max(0, remoteFileLen);
 
 					// calculate the local position for appending / resuming
 					localPosition = FileTransferModule.CalculateAppendLocalPosition(remotePath, existsMode, remotePosition);
@@ -174,16 +177,19 @@ namespace FluentFTP {
 				}
 
 				bool reached100Percent = false;
+				long bytesProcessed = 0;
+				long initialSize = remotePosition;
+				long prefix = remotePosition - localPosition;
+				canResume &= upStream.Position == initialSize;
 
 				// loop till entire file uploaded
 				while (localFileLen == 0 || localPosition < localFileLen) {
+					int readBytes = 0;
 					bool writing = false;
 					((FtpDataStream)upStream).DisposeOnError = false;
 					try {
 						// read a chunk of bytes from the file
-						int readBytes;
 						long limitCheckBytes = 0;
-						long bytesProcessed = 0;
 
 						sw.Start();
 						while ((readBytes = fileData.Read(buffer, 0, buffer.Length)) > 0) {
@@ -225,22 +231,20 @@ namespace FluentFTP {
 						break;
 					}
 					catch (IOException ex) when (writing) {
-
-						// resume if server disconnected midway, or throw if there is an exception doing that as well
-						if (!ResumeUpload(remotePath, ref upStream, remotePosition, ex)) {
-							sw.Stop();
+						// Retry at most once, and only when we can reproduce the missing bytes.
+						if (!canResume || !fileData.CanSeek || fileData.Position != localPosition + readBytes) {
 							throw;
 						}
+						canResume = false;
 
-						// since the remote stream has been seeked, we need to reposition the local stream too
-						if (fileData.CanSeek) {
-							fileData.Seek(localPosition, SeekOrigin.Begin);
-						}
-						else {
-							sw.Stop();
+						if (!ResumeUpload(remotePath, ref upStream, remotePosition, ex,
+							size => FileTransferModule.TrySeekUploadSource(fileData, size, initialSize, prefix, localFileLen))) {
 							throw;
 						}
-
+						remotePosition = upStream.Position;
+						localPosition = remotePosition - prefix;
+						bytesProcessed = localPosition;
+						upStream.SetLength(remoteFileDesiredLen);
 					}
 					catch (TimeoutException) {
 						// fix: attempting to upload data after we reached the end of the stream
@@ -332,23 +336,31 @@ namespace FluentFTP {
 		/// Setup a resume on an upload failure
 		/// </summary>
 		protected bool ResumeUpload(string remotePath, ref Stream upStream, long remotePosition, IOException ex) {
-			try {
-				// if resume possible
-				if (ex.IsResumeAllowed()) {
-					// close the old stream and drain its pending reply before retrying
-					if (upStream is FtpDataStream data && !data.IsDisposed) {
-						GetTransferReply(data, allowMissing: true);
-					}
-					LogWithPrefix(FtpTraceLevel.Info, "Attempting upload resume at position " + remotePosition);
+			return ResumeUpload(remotePath, ref upStream, remotePosition, ex, size => size == remotePosition);
+		}
 
-					// create and return a new stream starting at the current remotePosition
-					upStream = OpenAppendInternal(remotePath, Config.UploadDataType, 0, false);
-					upStream.Position = remotePosition;
-					return true;
+		private bool ResumeUpload(string remotePath, ref Stream upStream, long remotePosition, IOException ex, Func<long, bool> prepareSource) {
+			try {
+				if (!ex.IsResumeAllowed() || Config.UploadDataType != FtpDataType.Binary || ServerHandler?.AlwaysReadToEnd(remotePath) == true) {
+					return false;
 				}
 
-				// resume not allowed
-				return false;
+				// Collect the previous transfer reply before issuing SIZE.
+				if (upStream is FtpDataStream data && !data.IsDisposed) {
+					GetTransferReply(data, allowMissing: true);
+				}
+
+				SetDataType(FtpDataType.Binary);
+				long size = GetFileSize(remotePath);
+				if (size < 0 || !prepareSource(size)) {
+					return false;
+				}
+
+				LogWithPrefix(FtpTraceLevel.Info, "Attempting upload resume at position " + size);
+				// OpenAppend initializes the stream position. Pass -1 for a known empty
+				// file because 0 would request a second SIZE.
+				upStream = OpenAppendInternal(remotePath, Config.UploadDataType, size == 0 ? -1 : size, false);
+				return true;
 			}
 			catch (Exception resumeEx) {
 				throw new AggregateException("Additional error occured while trying to resume uploading the file '" + remotePath + "' at position " + remotePosition, new Exception[] { ex, resumeEx });
