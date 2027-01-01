@@ -47,6 +47,7 @@ namespace FluentFTP.Tests.Unit {
 			public int? ReadTimeoutMs { get; set; }
 			public int? DataConnectTimeoutMs { get; set; }
 			public int? DataReadTimeoutMs { get; set; }
+			public bool AdvertiseSize { get; set; }
 			public int? SizeResponse { get; set; }
 			public string? AsciiSizeResponse { get; set; }
 			public byte[]? ExpectedUpload { get; set; }
@@ -172,7 +173,7 @@ namespace FluentFTP.Tests.Unit {
 					case "SYST": await writer.WriteLineAsync("215 UNIX Type: L8"); break;
 					case "PWD": await writer.WriteLineAsync("257 \"/\""); break;
 					case "FEAT":
-						await writer.WriteLineAsync(options.SizeResponse.HasValue ? "211-Features\r\n SIZE\r\n211 End" : "500 No features");
+						await writer.WriteLineAsync(options.AdvertiseSize || options.SizeResponse.HasValue ? "211-Features\r\n SIZE\r\n211 End" : "500 No features");
 						break;
 					case "TYPE":
 						ascii = command == "TYPE A";
@@ -285,7 +286,9 @@ namespace FluentFTP.Tests.Unit {
 				m_ready = ready;
 				m_token = token;
 			}
+			public List<FtpProgress> Reports { get; } = new();
 			public void Report(FtpProgress value) {
+				Reports.Add(value);
 				m_ready.Wait(m_token);
 			}
 		}
