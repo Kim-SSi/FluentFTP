@@ -49,6 +49,7 @@ namespace FluentFTP.Tests.Unit {
 			public int? DataReadTimeoutMs { get; set; }
 			public bool AdvertiseSize { get; set; }
 			public int? SizeResponse { get; set; }
+			public string MissingSizeResponse { get; set; } = "550 No size";
 			public string? AsciiSizeResponse { get; set; }
 			public byte[]? ExpectedUpload { get; set; }
 			public bool KeepaliveBeforeActiveConnect { get; set; }
@@ -183,7 +184,7 @@ namespace FluentFTP.Tests.Unit {
 					case "SIZE":
 						options.OnSize?.Invoke();
 						await writer.WriteLineAsync(ascii && options.AsciiSizeResponse != null ? options.AsciiSizeResponse :
-							options.SizeResponse.HasValue ? $"213 {options.SizeResponse.Value}" : "550 No size");
+							options.SizeResponse.HasValue ? $"213 {options.SizeResponse.Value}" : options.MissingSizeResponse);
 						break;
 					case "REST":
 						if (options.OnRest != null) await options.OnRest(long.Parse(command.Split(' ')[1]), writer);
@@ -236,7 +237,8 @@ namespace FluentFTP.Tests.Unit {
 								Assert.Null(await ReadCommand());
 								return;
 							}
-							if (options.OnUploadData != null) {
+							bool upload = command.StartsWith("STOR", StringComparison.Ordinal) || command.StartsWith("APPE", StringComparison.Ordinal);
+							if (upload && options.OnUploadData != null) {
 								await options.OnUploadData(command, data, socket, token);
 							}
 							else if (options.OnDownloadData != null) {
@@ -248,7 +250,7 @@ namespace FluentFTP.Tests.Unit {
 									Assert.Equal(options.KeepaliveCommand, await reader.ReadLineAsync().WaitAsync(token));
 								}
 								ready.Set();
-								if (command.StartsWith("STOR", StringComparison.Ordinal) || command.StartsWith("APPE", StringComparison.Ordinal)) {
+								if (upload) {
 									using var received = new MemoryStream();
 									await data.CopyToAsync(received, token);
 									Assert.Equal(options.ExpectedUpload ?? Payload, received.ToArray());

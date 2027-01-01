@@ -61,35 +61,19 @@ namespace FluentFTP {
 					m_daemonSemaphore.Release();
 				}
 
-				// An ASCII SIZE can differ from the prefix length of a binary upload.
-				if (Config.UploadDataType == FtpDataType.Binary &&
-					existsMode is FtpRemoteExists.Resume or FtpRemoteExists.ResumeNoCheck or FtpRemoteExists.AddToEnd or FtpRemoteExists.AddToEndNoCheck) {
-					SetDataType(FtpDataType.Binary);
-				}
-
 				long localPosition = 0, remotePosition = 0, remoteFileLen = -1;
 				// An aborted in-place STOR can leave the old file intact. Its size
 				// cannot establish how many bytes of this upload were retained.
 				bool canResume = existsMode != FtpRemoteExists.OverwriteInPlace;
 
-				// check if the file exists, and skip, overwrite or append
-				if (existsMode == FtpRemoteExists.NoCheck || existsMode == FtpRemoteExists.OverwriteInPlace) {
-				}
-				else if (existsMode is FtpRemoteExists.ResumeNoCheck or FtpRemoteExists.AddToEndNoCheck) {
-
-					// start from the end of the remote file, or if failed to read the length then start from the beginning
-					remoteFileLen = GetFileSize(remotePath);
-					canResume = remoteFileLen >= 0;
-					remoteFileLen = remotePosition = Math.Max(0, remoteFileLen);
-
-					// calculate the local position for appending / resuming
-					localPosition = FileTransferModule.CalculateAppendLocalPosition(remotePath, existsMode, remotePosition);
-
-				}
-				else {
-
+				bool appendIfExists = existsMode is FtpRemoteExists.Resume or FtpRemoteExists.AddToEnd;
+				bool appendWithoutCheck = existsMode is FtpRemoteExists.ResumeNoCheck or FtpRemoteExists.AddToEndNoCheck;
+				if (!appendWithoutCheck && existsMode is not (FtpRemoteExists.NoCheck or FtpRemoteExists.OverwriteInPlace)) {
 					// check if the remote file exists
 					if (!fileExistsKnown) {
+						if (appendIfExists && Config.UploadDataType == FtpDataType.Binary) {
+							SetDataType(FtpDataType.Binary);
+						}
 						fileExists = FileExists(remotePath);
 					}
 
@@ -112,16 +96,18 @@ namespace FluentFTP {
 							DeleteFile(remotePath);
 						}
 					}
-					else if (existsMode is FtpRemoteExists.Resume or FtpRemoteExists.AddToEnd) {
-						if (fileExists) {
+				}
 
-							// start from the end of the remote file, or if failed to read the length then start from the beginning
-							remoteFileLen = remotePosition = GetFileSize(remotePath, 0);
-
-							// calculate the local position for appending / resuming
-							localPosition = FileTransferModule.CalculateAppendLocalPosition(remotePath, existsMode, remotePosition);
-						}
+				if (appendWithoutCheck || (fileExists && appendIfExists)) {
+					// FileExists can issue an ASCII listing. Measure the prefix in the
+					// same binary mode as the recovery SIZE, even after that listing.
+					if (Config.UploadDataType == FtpDataType.Binary) {
+						SetDataType(FtpDataType.Binary);
 					}
+					remoteFileLen = GetFileSize(remotePath);
+					canResume = remoteFileLen >= 0;
+					remoteFileLen = remotePosition = Math.Max(0, remoteFileLen);
+					localPosition = FileTransferModule.CalculateAppendLocalPosition(remotePath, existsMode, remotePosition);
 				}
 
 				// ensure the remote dir exists .. only if the file does not already exist!
@@ -163,7 +149,7 @@ namespace FluentFTP {
 				}
 
 				// open a file connection
-				if (remotePosition == 0 && existsMode is not (FtpRemoteExists.ResumeNoCheck or FtpRemoteExists.AddToEndNoCheck)) {
+				if (remotePosition == 0 && !appendWithoutCheck) {
 					upStream = OpenWriteInternal(remotePath, Config.UploadDataType, remoteFileLen, false);
 				}
 				else {
@@ -194,6 +180,9 @@ namespace FluentFTP {
 				}
 
 				bool reached100Percent = false;
+				// Progress counts only bytes belonging to this upload, excluding any
+				// previously uploaded part of a resumed file.
+				long progressSize = localFileLen - localPosition;
 				long bytesProcessed = 0;
 				long initialSize = remotePosition;
 				long prefix = remotePosition - localPosition;
@@ -224,7 +213,7 @@ namespace FluentFTP {
 
 							// send progress reports
 							if (progress != null) {
-								ReportProgress(progress, localFileLen, localPosition, bytesProcessed, DateTime.Now - transferStarted, localPath, remotePath, metaProgress);
+								ReportProgress(progress, progressSize, localPosition, bytesProcessed, DateTime.Now - transferStarted, localPath, remotePath, metaProgress);
 								if (upStream.Position >= upStream.Length) {
 									reached100Percent = true;
 								}
@@ -260,7 +249,7 @@ namespace FluentFTP {
 						}
 						remotePosition = upStream.Position;
 						localPosition = remotePosition - prefix;
-						bytesProcessed = localPosition;
+						bytesProcessed = remotePosition - initialSize;
 						upStream.SetLength(remoteFileDesiredLen);
 					}
 					catch (TimeoutException) {
