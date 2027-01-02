@@ -121,8 +121,36 @@ namespace FluentFTP {
 				if (!downloadSuccess) {
 					LogWithPrefix(FtpTraceLevel.Info, "Failed to download file.");
 
-					if (attemptsLeft > 0)
+					if (attemptsLeft > 0) {
 						LogWithPrefix(FtpTraceLevel.Info, "Retrying to download file.");
+						// Keep fresh downloads independent of REST, even in Resume mode.
+						restartPos = restartPos > 0
+							? FtpFileStream.GetFileSize(localPath, true) : 0;
+						knownFileSize = 0;
+						if (restartPos > 0 && Config.DownloadDataType == FtpDataType.Binary) {
+							long currentSize;
+							try {
+								using (BeginDataStreamSetup()) {
+									SetDataType(FtpDataType.Binary);
+									currentSize = GetFileSize(remotePath);
+								}
+							}
+							catch (Exception ex) when (ex is IOException or TimeoutException) {
+								// The control connection was lost. Retry without trusting a prefix at EOF.
+								LogWithPrefix(FtpTraceLevel.Verbose, "Could not refresh SIZE before retry.", ex);
+								currentSize = 0;
+							}
+							// A failed final reply can leave a complete local file. Restarting
+							// at EOF would skip validation or fail in a proxy's REST helper.
+							if (currentSize >= 0 && restartPos >= currentSize) {
+								restartPos = 0;
+							}
+							else if (currentSize > 0 && !IsProxy()) {
+								knownFileSize = currentSize;
+							}
+						}
+						isAppend = restartPos > 0;
+					}
 				}
 
 				// if verification is needed
@@ -133,6 +161,9 @@ namespace FluentFTP {
 						LogWithPrefix(FtpTraceLevel.Verbose, "Retrying due to failed verification." + (existsMode == FtpLocalExists.Overwrite ? "  Overwrite will occur." : "") + "  " + attemptsLeft + " attempts remaining");
 						// Force overwrite if a retry is required
 						existsMode = FtpLocalExists.Overwrite;
+						restartPos = 0;
+						isAppend = false;
+						knownFileSize = 0;
 					}
 				}
 			} while ((!downloadSuccess || !verified) && attemptsLeft > 0);

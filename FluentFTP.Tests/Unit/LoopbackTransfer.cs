@@ -57,6 +57,7 @@ namespace FluentFTP.Tests.Unit {
 			public bool CloseAfterTransfer { get; set; }
 			public bool CloseOnlyFirstTransfer { get; set; }
 			public bool CloseOnNoop { get; set; }
+			public int ResetOnSizeQuery { get; set; }
 			public Action? OnSize { get; set; }
 			public Func<string, CancellationToken, Task<string>>? OnType { get; set; }
 			public bool IdleKeepalives { get; set; }
@@ -148,6 +149,7 @@ namespace FluentFTP.Tests.Unit {
 			using var passive = Listen();
 			await writer.WriteLineAsync("220 Ready");
 			int activePort = 0;
+			int sizeQueries = 0;
 			bool fxp = false;
 			bool ascii = false;
 
@@ -184,6 +186,10 @@ namespace FluentFTP.Tests.Unit {
 						await writer.WriteLineAsync(options.OnType == null ? "200 OK" : await options.OnType(command, token));
 						break;
 					case "SIZE":
+						if (session == 1 && ++sizeQueries == options.ResetOnSizeQuery) {
+							control.Socket.LingerState = new LingerOption(true, 0);
+							return;
+						}
 						options.OnSize?.Invoke();
 						await writer.WriteLineAsync(ascii && options.AsciiSizeResponse != null ? options.AsciiSizeResponse :
 							options.SizeResponse.HasValue ? $"213 {options.SizeResponse.Value}" : "550 No size");
