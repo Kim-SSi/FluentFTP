@@ -8,7 +8,6 @@ using System.Threading.Tasks;
 using FluentFTP.Client.Modules;
 using FluentFTP.Exceptions;
 using FluentFTP.Helpers;
-using FluentFTP.Proxy.SyncProxy;
 using FluentFTP.Streams;
 
 namespace FluentFTP {
@@ -84,17 +83,6 @@ namespace FluentFTP {
 					remoteSize = downStream.Length > 0 ? downStream.Length : Config.DownloadDataType == FtpDataType.Binary ? knownFileSize : 0;
 					fileLen = stopPosition > 0 && (remoteSize <= 0 || stopPosition < remoteSize)
 						? stopPosition : remoteSize;
-				}
-
-				// Fix: workaround for SOCKS4 and SOCKS4a proxies
-				if (restartPosition == 0) {
-					if (this is FtpClientSocks4Proxy || this is FtpClientSocks4aProxy) {
-
-						// first 6 bytes contains 2 bytes of unknown (to me) purpose and 4 ip address bytes
-						// we need to skip them otherwise they will be downloaded to the file
-						// moreover, these bytes cause "Failed to get the EPSV port" error
-						downStream.Read(new byte[6], 0, 6);
-					}
 				}
 
 				// A reported SIZE can be smaller than the requested range. Only the stop position caps that read.

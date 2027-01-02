@@ -1,25 +1,5 @@
-﻿
-/* Unmerged change from project 'FluentFTP (net472)'
-Before:
-using FluentFTP.Proxy.Socks;
-After:
-using FluentFTP;
-using FluentFTP.Proxy;
-using FluentFTP.Proxy.Socks;
-*/
-
-/* Unmerged change from project 'FluentFTP (net462)'
-Before:
-using FluentFTP.Proxy.Socks;
-After:
-using FluentFTP;
-using FluentFTP.Proxy;
-using FluentFTP.Proxy.Socks;
-*/
 using FluentFTP.Client.BaseClient;
 using FluentFTP.Proxy.Socks;
-using System.Threading;
-using System.Threading.Tasks;
 
 namespace FluentFTP.Proxy.SyncProxy {
 
@@ -40,14 +20,6 @@ namespace FluentFTP.Proxy.SyncProxy {
 		/// </summary>
 		protected override BaseFtpClient Create() {
 			return new FtpClientSocks4Proxy(Proxy);
-		}
-
-		/// <summary>
-		/// Called during Connect(). Typically extended by FTP proxies.
-		/// </summary>
-		protected override void Handshake() {
-			((IInternalFtpClient)this).GetBaseStream().Read(new byte[6], 0, 6);
-			base.Handshake();
 		}
 
 		/// <summary>

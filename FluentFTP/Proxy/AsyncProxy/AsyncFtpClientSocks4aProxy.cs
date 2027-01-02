@@ -24,14 +24,6 @@ namespace FluentFTP.Proxy.AsyncProxy {
 			return new AsyncFtpClientSocks4aProxy(Proxy);
 		}
 
-		/// <summary>
-		/// Called during <see cref="ConnectAsync(FtpSocketStream, CancellationToken)"/>. Typically extended by FTP proxies.
-		/// </summary>
-		protected override async Task HandshakeAsync(CancellationToken token = default) {
-			await ((IInternalFtpClient)this).GetBaseStream().ReadAsync(new byte[6], 0, 6, token);
-			await base.HandshakeAsync(token);
-		}
-
 		/// <inheritdoc />
 		protected override async Task ConnectAsync(FtpSocketStream stream, CancellationToken cancellationToken) {
 			await base.ConnectAsync(stream, cancellationToken);

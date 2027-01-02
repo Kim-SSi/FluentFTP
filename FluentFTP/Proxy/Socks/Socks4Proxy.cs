@@ -9,6 +9,7 @@ using System.Threading.Tasks;
 
 namespace FluentFTP.Proxy.Socks {
 	internal sealed class Socks4Proxy {
+		private const int ReplyLength = 8;
 		private readonly string _destinationHost;
 		private readonly int _destinationPort;
 		private readonly FtpSocketStream _socketStream;
@@ -44,52 +45,74 @@ namespace FluentFTP.Proxy.Socks {
 		}
 
 		public void Connect() {
-			var buffer = CreateRequest();
-			_socketStream.Write(buffer, 0, buffer.Length);
+			try {
+				var buffer = CreateRequest();
+				_socketStream.Write(buffer, 0, buffer.Length);
 
-			var receivedBytes = _socketStream.Read(buffer, 0, 2);
-			if (receivedBytes != 2) {
-				_socketStream.Close();
-				throw new FtpProxyException($"Negotiation Response had an invalid length of {receivedBytes}");
+				// Read only the CONNECT reply. The FTP greeting may already be queued behind it.
+				int offset = 0;
+				while (offset < ReplyLength) {
+					int count = _socketStream.Read(buffer, offset, ReplyLength - offset);
+					if (count == 0) {
+						throw new FtpProxyException($"Incomplete SOCKS4 reply ({offset} of {ReplyLength} bytes)");
+					}
+					offset += count;
+				}
+				ValidateReply(buffer);
 			}
-			if (buffer[1] != 90) {
+			catch {
 				_socketStream.Close();
-				if (buffer[1] == 91) {
-					throw new FtpProxyException("Request rejected or failed");
-				}
-				if (buffer[1] == 92) {
-					throw new FtpProxyException("Request rejected becuase SOCKS server cannot connect to identd on the client");
-				}
-				if (buffer[1] == 93) {
-					throw new FtpProxyException("Request rejected because the client program and identd report different user-ids");
-				}
-				throw new FtpProxyException($"Unknown error with code {buffer[1]}");
+				throw;
 			}
 		}
 
 		public async Task ConnectAsync(CancellationToken cancellationToken) {
-			var buffer = CreateRequest();
-			await _socketStream.WriteAsync(buffer, 0, buffer.Length, cancellationToken);
-
-			var receivedBytes = await _socketStream.ReadAsync(buffer, 0, 2, cancellationToken);
-			if (receivedBytes != 2) {
-				_socketStream.Close();
-				throw new FtpProxyException($"Negotiation Response had an invalid length of {receivedBytes}");
+			// A failed proxy read must not run FTP transfer cleanup on a cloned client.
+			var disposeOnError = _socketStream.DisposeOnError;
+			if (_socketStream is FtpDataStream) {
+				_socketStream.DisposeOnError = false;
 			}
-			if (buffer[1] != 90) {
-				_socketStream.Close();
-				if (buffer[1] == 91) {
-					throw new FtpProxyException("Request rejected or failed");
+			try {
+				var buffer = CreateRequest();
+				await _socketStream.WriteAsync(buffer, 0, buffer.Length, cancellationToken);
+
+				int offset = 0;
+				while (offset < ReplyLength) {
+					int count = await _socketStream.ReadAsync(buffer, offset, ReplyLength - offset, cancellationToken);
+					if (count == 0) {
+						throw new FtpProxyException($"Incomplete SOCKS4 reply ({offset} of {ReplyLength} bytes)");
+					}
+					offset += count;
 				}
-				if (buffer[1] == 92) {
-					throw new FtpProxyException("Request rejected becuase SOCKS server cannot connect to identd on the client");
-				}
-				if (buffer[1] == 93) {
-					throw new FtpProxyException("Request rejected because the client program and identd report different user-ids");
-				}
-				throw new FtpProxyException($"Unknown error with code {buffer[1]}");
+				ValidateReply(buffer);
+			}
+			catch {
+				// No FTP transfer has started. Close only the socket, even for a cloned client.
+				await _socketStream.DisposeAsync();
+				throw;
+			}
+			finally {
+				_socketStream.DisposeOnError = disposeOnError;
 			}
 		}
 
+		private void ValidateReply(byte[] reply) {
+			if (reply[0] != 0) {
+				throw new FtpProxyException($"Invalid SOCKS4 reply version {reply[0]}");
+			}
+
+			switch (reply[1]) {
+				case 90:
+					break;
+				case 91:
+					throw new FtpProxyException("Request rejected or failed");
+				case 92:
+					throw new FtpProxyException("Request rejected because SOCKS server cannot connect to identd on the client");
+				case 93:
+					throw new FtpProxyException("Request rejected because the client program and identd report different user-ids");
+				default:
+					throw new FtpProxyException($"Unknown error with code {reply[1]}");
+			}
+		}
 	}
 }
