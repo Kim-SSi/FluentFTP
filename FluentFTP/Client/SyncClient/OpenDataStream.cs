@@ -4,6 +4,7 @@ using System.Net.Sockets;
 using System.Text.RegularExpressions;
 using System.Linq;
 using System.Net;
+using FluentFTP.Exceptions;
 using FluentFTP.Helpers;
 using System.Threading;
 using System.Threading.Tasks;
@@ -65,5 +66,40 @@ namespace FluentFTP {
 			return stream;
 		}
 
+		private void RestartDataStream(FtpDataStream stream, long restart) {
+			try {
+				// #887: keep raw EOF handling, but an estimate cannot bound a download.
+				if (IsProxy() && !(m_proxyRestartRequired && ServerHandler?.AlwaysReadToEnd(LastStreamPath) == true)) {
+					var type = Status.CurrentDataType;
+					var length = type == FtpDataType.ASCII && Status.FileSizeASCIINotSupported
+						? -1 : GetFileSize(LastStreamPath);
+					if (Status.CurrentDataType != type) {
+						SetDataType(type);
+					}
+					if (type == FtpDataType.ASCII && Status.FileSizeASCIINotSupported) {
+						length = -1;
+					}
+					if (length > 0) {
+						stream.SetLength(length);
+					}
+					if (length >= 0 && restart >= length) {
+						if (m_proxyRestartRequired) {
+							throw new EndOfStreamException("Cannot resume a proxy download at or beyond the reported end of the file.");
+						}
+						return;
+					}
+				}
+
+				var reply = Execute("REST " + restart);
+				if (!reply.Success) {
+					throw new FtpCommandException(reply);
+				}
+			}
+			catch {
+				// No transfer started. Release the passive socket or active listener without reading a reply.
+				stream.Dispose();
+				throw;
+			}
+		}
 	}
 }

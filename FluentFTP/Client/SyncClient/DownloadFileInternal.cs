@@ -43,10 +43,11 @@ namespace FluentFTP {
 			}
 
 			try {
-				// get file size if progress requested
+				// Estimated lengths cannot cap a requested range.
+				bool alwaysReadToEnd = ServerHandler?.AlwaysReadToEnd(remotePath) == true;
 				long fileLen = 0;
 
-				if (progress != null) {
+				if (progress != null && !alwaysReadToEnd) {
 					fileLen = knownFileSize > 0 ? knownFileSize : GetFileSize(remotePath);
 				}
 
@@ -56,7 +57,7 @@ namespace FluentFTP {
 				}
 
 				// open the file for reading
-				downStream = OpenReadInternal(remotePath, Config.DownloadDataType, fileLen, restartPosition, false);
+				downStream = OpenDownloadStream(remotePath, fileLen, restartPosition);
 
 				// Fix: workaround for SOCKS4 and SOCKS4a proxies
 				if (restartPosition == 0) {
@@ -75,7 +76,7 @@ namespace FluentFTP {
 				// we read until EOF instead of reading a specific number of bytes
 				var readToEnd = (fileLen <= 0) ||
 								(Config.DownloadDataType == FtpDataType.ASCII && stopPosition == 0) ||
-								(ServerHandler != null && ServerHandler.AlwaysReadToEnd(remotePath));
+								alwaysReadToEnd;
 
 				const int rateControlResolution = 100;
 				var rateLimitBytes = Config.DownloadRateLimit != 0 ? (long)Config.DownloadRateLimit * 1024 : 0;
@@ -278,6 +279,23 @@ namespace FluentFTP {
 			}
 		}
 
+		// A high-level download must never append the start of the file when #887 suppresses REST.
+		private bool m_proxyRestartRequired;
+
+		private Stream OpenDownloadStream(string path, long length, long restart) {
+			m_proxyRestartRequired = restart > 0 && IsProxy();
+			try {
+				// For proxy restarts, check SIZE only once, after TYPE, when issuing REST.
+				if (m_proxyRestartRequired && length == 0) {
+					length = -1;
+				}
+				return OpenReadInternal(path, Config.DownloadDataType, length, restart, false);
+			}
+			finally {
+				m_proxyRestartRequired = false;
+			}
+		}
+
 		/// <summary>
 		/// Setup a resume on failure of download
 		/// </summary>
@@ -291,11 +309,12 @@ namespace FluentFTP {
 					LogWithPrefix(FtpTraceLevel.Info, "Attempting download resume from offset " + offset);
 
 					// create and return a new stream starting at the current remotePosition
-					downStream = OpenReadInternal(remotePath, Config.DownloadDataType, 0, offset, false);
-
-					// resume not allowed
+					downStream = OpenDownloadStream(remotePath, 0, offset);
 					return true;
 				}
+			}
+			catch (EndOfStreamException) when (offset > 0 && IsProxy()) {
+				return false;
 			}
 			catch (Exception resumeEx) {
 				throw new AggregateException("Additional error occured while trying to resume downloading the file '" + remotePath + "' from offset " + offset, new Exception[] { ex, resumeEx });

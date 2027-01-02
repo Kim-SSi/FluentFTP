@@ -140,23 +140,7 @@ namespace FluentFTP {
 			stream.SetSocketOption(SocketOptionLevel.Socket, SocketOptionName.KeepAlive, Config.SocketKeepAlive);
 
 			if (restart > 0) {
-				// Fix for #887: When downloading through SOCKS proxy, the restart param is incorrect and needs to be ignored.
-				// Restart is set to the length of the already downloaded file (i.e. if the file is 1000 bytes, it restarts with restart parameter 1000 or 1001 after file is successfully downloaded)
-				if (IsProxy()) {
-					var length = await GetFileSize(LastStreamPath, -1L, token);
-					if (restart < length) {
-						reply = await Execute("REST " + restart, token);
-						if (!reply.Success) {
-							throw new FtpCommandException(reply);
-						}
-					}
-				}
-				else {
-					// Note: If this implementation causes an issue with non-proxy downloads too then we need to use the above implementation for all clients.
-					if (!(reply = await Execute("REST " + restart, token)).Success) {
-						throw new FtpCommandException(reply);
-					}
-				}
+				await RestartDataStreamAsync(stream, restart, token);
 			}
 
 			reply = await Execute(command, token);
