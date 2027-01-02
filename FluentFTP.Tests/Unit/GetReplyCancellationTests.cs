@@ -25,6 +25,29 @@ namespace FluentFTP.Tests.Unit {
 		}
 
 		[Theory]
+		[InlineData(true)]
+		[InlineData(false)]
+		public async Task CancelledDataCloseRetiresBothStreams(bool connected) {
+			using var listener = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp);
+			listener.Bind(new IPEndPoint(IPAddress.Loopback, 0));
+			listener.Listen(1);
+			using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+			using var client = new TestClient();
+			var ftp = (IInternalFtpClient)client;
+			var control = ftp.GetBaseStream();
+			await control.ConnectAsync("127.0.0.1", ((IPEndPoint)listener.LocalEndPoint!).Port, FtpIpVersion.IPv4, deadline.Token);
+			using var server = await listener.AcceptAsync(deadline.Token);
+			if (!connected) control.ConnectionState = FtpConnectionState.PendingDisconnect;
+			using var data = new FtpDataStream(client) { CommandStatus = new FtpReply { Code = "150" } };
+			var token = new CancellationToken(canceled: true);
+			var error = await Assert.ThrowsAnyAsync<OperationCanceledException>(() => data.CloseAsync(token).AsTask());
+			Assert.Equal(token, error.CancellationToken);
+			Assert.True(control.IsDisposed);
+			Assert.Null(ftp.GetBaseStream());
+			Assert.True(data.IsDisposed);
+		}
+
+		[Theory]
 		[InlineData(false)]
 		[InlineData(true)]
 		public async Task CancelledReplyDisposesControlStream(bool exhaustNoop) {

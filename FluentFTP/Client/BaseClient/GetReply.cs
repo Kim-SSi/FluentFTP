@@ -480,12 +480,16 @@ namespace FluentFTP.Client.BaseClient {
 			}
 			await m_daemonSemaphore.WaitAsync();
 			try {
-				if (m_stream != null) {
-					await m_stream.CloseAsync();
-					m_stream = null;
+				try {
+					if (m_stream != null) {
+						await m_stream.CloseAsync();
+					}
 				}
-				if (stream != null) {
-					await stream.DisposeAsync(CancellationToken.None);
+				finally {
+					m_stream = null;
+					if (stream != null) {
+						await stream.DisposeAsync(CancellationToken.None);
+					}
 				}
 			}
 			finally {

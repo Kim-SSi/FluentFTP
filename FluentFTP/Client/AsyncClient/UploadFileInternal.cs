@@ -20,6 +20,7 @@ namespace FluentFTP {
 			FtpRemoteExists existsMode, bool fileExists, bool fileExistsKnown, IProgress<FtpProgress> progress, CancellationToken token, FtpProgress metaProgress) {
 
 			Stream upStream = null;
+			bool uploadCompleted = false;
 
 			// throw an error if need to resume uploading and cannot seek the local file stream
 			if (!fileData.CanSeek && existsMode == FtpRemoteExists.Resume) {
@@ -256,6 +257,7 @@ namespace FluentFTP {
 					}
 				}
 
+				uploadCompleted = true;
 				try {
 					// flush any buffered data first
 					await upStream.FlushAsync(token);
@@ -312,6 +314,9 @@ namespace FluentFTP {
 				return FtpStatus.Success;
 			}
 			catch (Exception ex1) {
+				if (!uploadCompleted && upStream is FtpDataStream incomplete && !incomplete.IsDisposed) {
+					incomplete.ConnectionState = FtpConnectionState.PendingDisconnect;
+				}
 				await CloseFailedTransferAsync(upStream as FtpDataStream, token, throwOnFailure: ex1 is AuthenticationException);
 				if (ex1 is AuthenticationException) {
 					throw;
@@ -346,6 +351,7 @@ namespace FluentFTP {
 				if (ex.IsResumeAllowed()) {
 					// close the old stream and drain its pending reply before retrying
 					if (upStream is FtpDataStream data && !data.IsDisposed) {
+						data.ConnectionState = FtpConnectionState.PendingDisconnect;
 						await GetTransferReplyAsync(data, token, allowMissing: true);
 					}
 					LogWithPrefix(FtpTraceLevel.Info, "Attempting upload resume at position " + remotePosition);
