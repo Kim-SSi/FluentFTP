@@ -31,12 +31,7 @@ namespace FluentFTP {
 			}
 
 			StartListeningOnPort(stream);
-#if NETSTANDARD || NET5_0_OR_GREATER
 			var args = stream.BeginAccept();
-#endif
-#if NETFRAMEWORK
-			var ar = stream.BeginAccept(null, null);
-#endif
 
 			if (type is FtpDataConnectionType.EPRT or FtpDataConnectionType.AutoActive) {
 				var ipver = 0;
@@ -82,23 +77,7 @@ namespace FluentFTP {
 			}
 
 			if (restart > 0) {
-				// Fix for #887: When downloading through SOCKS proxy, the restart param is incorrect and needs to be ignored.
-				// Restart is set to the length of the already downloaded file (i.e. if the file is 1000 bytes, it restarts with restart parameter 1000 or 1001 after file is successfully downloaded)
-				if (IsProxy()) {
-					var length = await GetFileSize(LastStreamPath, -1L, token);
-					if (restart < length) {
-						reply = await Execute("REST " + restart, token);
-						if (!reply.Success) {
-							throw new FtpCommandException(reply);
-						}
-					}
-				}
-				else {
-					// Note: If this implementation causes an issue with non-proxy downloads too then we need to use the above implementation for all clients.
-					if (!(reply = await Execute("REST " + restart, token)).Success) {
-						throw new FtpCommandException(reply);
-					}
-				}
+				await RestartDataStreamAsync(stream, restart, token);
 			}
 
 			if (!(reply = await Execute(command, token)).Success) {
@@ -111,37 +90,27 @@ namespace FluentFTP {
 			// when the stream is closed so always set it
 			// otherwise things can get out of sync.
 			stream.CommandStatus = reply;
+			try {
+				stream.EndAccept(args, Config.DataConnectionConnectTimeout);
+				stream.ConnectionState = FtpConnectionState.Connected;
 
-#if NETSTANDARD || NET5_0_OR_GREATER
-			stream.EndAccept(args, Config.DataConnectionConnectTimeout);
-#endif
-#if NETFRAMEWORK
-			ar.AsyncWaitHandle.WaitOne(Config.DataConnectionConnectTimeout);
-			if (Type.GetType("Mono.Runtime") == null) {
-				ar.AsyncWaitHandle.Close();  // See issue #648 this needs to be commented out for MONO
+				if (Config.DataConnectionEncryption && Config.EncryptionMode != FtpEncryptionMode.None && !Status.ConnectionFTPSFailure) {
+					await stream.ActivateEncryptionAsync(m_host,
+						Config.ClientCertificates.Count > 0 ? Config.ClientCertificates : null,
+						Config.SslProtocols,
+						token: token);
+				}
+
+				stream.SetSocketOption(SocketOptionLevel.Socket, SocketOptionName.KeepAlive, Config.SocketKeepAlive);
+				stream.ReadTimeout = Config.DataConnectionReadTimeout;
+				stream.WriteTimeout = Config.DataConnectionWriteTimeout;
+
+				return stream;
 			}
-			if (!ar.IsCompleted) {
-				await stream.CloseAsync(token);
-				throw new TimeoutException("Timed out waiting for the server to connect to the active data socket.");
+			catch {
+				await AbandonTransferAsync(stream);
+				throw;
 			}
-
-			stream.EndAccept(ar);
-#endif
-
-			stream.ConnectionState = FtpConnectionState.Connected;
-
-			if (Config.DataConnectionEncryption && Config.EncryptionMode != FtpEncryptionMode.None && !Status.ConnectionFTPSFailure) {
-				await stream.ActivateEncryptionAsync(m_host,
-					Config.ClientCertificates.Count > 0 ? Config.ClientCertificates : null,
-					Config.SslProtocols,
-					token: token);
-			}
-
-			stream.SetSocketOption(SocketOptionLevel.Socket, SocketOptionName.KeepAlive, Config.SocketKeepAlive);
-			stream.ReadTimeout = Config.DataConnectionReadTimeout;
-			stream.WriteTimeout = Config.DataConnectionWriteTimeout;
-
-			return stream;
 		}
 
 	}

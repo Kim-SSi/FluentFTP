@@ -66,7 +66,10 @@ namespace FluentFTP {
 			long knownFileSize = 0;
 			long restartPos = 0;
 			if (existsMode == FtpLocalExists.Resume && File.Exists(localPath)) {
-				knownFileSize = GetFileSize(remotePath);
+				using (BeginDataStreamSetup()) {
+					SetDataType(Config.DownloadDataType);
+					knownFileSize = GetFileSize(remotePath);
+				}
 				restartPos = FtpFileStream.GetFileSize(localPath, false);
 				if (knownFileSize.Equals(restartPos)) {
 					LogWithPrefix(FtpTraceLevel.Info, "Skipping file because Resume is enabled and file is fully downloaded (Remote: " + remotePath + ", Local: " + localPath + ")");

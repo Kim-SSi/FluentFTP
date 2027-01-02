@@ -1,12 +1,30 @@
 ﻿using FluentFTP.Client.BaseClient;
 using System;
 using System.Collections.Generic;
+using System.IO;
 using System.Linq;
 using System.Text;
 using System.Threading.Tasks;
 
 namespace FluentFTP.Client.Modules {
 	internal static class FileTransferModule {
+
+		// A failed write may have reached the server in part, and earlier writes may still
+		// have been buffered. Only the server's SIZE tells us how much to send again.
+		internal static bool TrySeekUploadSource(Stream source, long size, long initialSize, long prefix, long length) {
+			if (size < initialSize) {
+				return false;
+			}
+
+			// AddToEnd preserves a prefix that is not part of the local file.
+			long offset = size - prefix;
+			if (offset > source.Position || (length > 0 && offset >= length)) {
+				return false;
+			}
+
+			source.Seek(offset, SeekOrigin.Begin);
+			return source.Position == offset;
+		}
 
 		/// <summary>
 		/// Calculate the position from which to append.
