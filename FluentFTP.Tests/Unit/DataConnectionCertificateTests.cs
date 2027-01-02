@@ -4,6 +4,7 @@ using System.IO;
 using System.Net;
 using System.Net.Security;
 using System.Net.Sockets;
+using System.Reflection;
 using System.Security.Authentication;
 using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
@@ -12,6 +13,7 @@ using System.Threading;
 using System.Threading.Tasks;
 using FluentFTP.BouncyCastle;
 using FluentFTP.Client.BaseClient;
+using FluentFTP.Exceptions;
 using Xunit;
 
 namespace FluentFTP.Tests.Unit {
@@ -23,6 +25,88 @@ namespace FluentFTP.Tests.Unit {
 	/// a different one on data connections, as an attacker intercepting only the data path would.
 	/// </summary>
 	public class DataConnectionCertificateTests {
+        private sealed class InterruptedLocalUpload : MemoryStream {
+            public InterruptedLocalUpload() : base(new byte[16]) {}
+            public override int Read(byte[] buffer, int offset, int count) {
+                if (Position != 0) throw new IOException("Source failed after four bytes");
+                return base.Read(buffer,offset,Math.Min(count,4));
+            }
+            public override Task<int> ReadAsync(byte[] buffer,int offset,int count,CancellationToken token) =>
+                Task.FromResult(Read(buffer,offset,count));
+        }
+
+        private sealed class InterruptedNonSeekableUpload : MemoryStream {
+            public InterruptedNonSeekableUpload() : base(new byte[16]) {}
+            public override bool CanSeek => false;
+            public override long Length => throw new NotSupportedException();
+            public override int Read(byte[] buffer, int offset, int count) {
+                if (Position != 0) throw new IOException("Source failed after four bytes");
+                return base.Read(buffer, offset, Math.Min(count, 4));
+            }
+            public override Task<int> ReadAsync(byte[] buffer, int offset, int count, CancellationToken token) =>
+                Task.FromResult(Read(buffer, offset, count));
+        }
+
+        [Tls13Theory]
+        [InlineData(false, false, false, false)]
+        [InlineData(true, false, false, false)]
+        [InlineData(false, true, false, false)]
+        [InlineData(true, true, false, false)]
+        [InlineData(false, false, true, false)]
+        [InlineData(true, false, true, false)]
+        [InlineData(false, true, true, false)]
+        [InlineData(true, true, true, false)]
+        [InlineData(false, false, true, true)]
+        [InlineData(true, false, true, true)]
+        [InlineData(false, true, true, true)]
+        [InlineData(true, true, true, true)]
+        public async Task ReviewFailedUploadShutdown(bool useAsync,bool stall,bool nonSeekable,bool append) {
+            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+            using var server = new LoopbackFtpsServer(m_serverCertificate,m_serverCertificate,timeout.Token,SslProtocols.Tls13);
+            using var client = CreateClient(useAsync,"SslStream",server.Port);
+            client.Config.SslProtocols = SslProtocols.Tls13;
+            client.Config.DataConnectionReadTimeout = 400;
+            client.ValidateCertificate += (_, e) => e.Accept = IsServerCertificate(e.Certificate);
+            var logger = new ShutdownLogger();
+            client.Logger = logger;
+            if (stall) server.AfterUpload = async (_,ct) => await Task.Delay(1200,ct);
+            var timer = new System.Diagnostics.Stopwatch();
+            FtpTlsShutdownContext? observed=null;
+            Examples.TlsUploadShutdown.Enable(client.Config);
+            var sync = client.Config.OnTlsUploadShutdown;
+            var asyncDrain = client.Config.OnTlsUploadShutdownAsync;
+            client.Config.OnTlsUploadShutdown = context => {
+                observed=context;
+                timer.Start();
+                try {sync!(context);} finally {timer.Stop();}
+            };
+            client.Config.OnTlsUploadShutdownAsync = async (context,ct) => {
+                observed=context;
+                timer.Start();
+                try {await asyncDrain!(context,ct);} finally {timer.Stop();}
+            };
+            FtpStatus status;
+            using Stream source = nonSeekable ? new InterruptedNonSeekableUpload() : new InterruptedLocalUpload();
+            var mode = append ? FtpRemoteExists.AddToEndNoCheck : FtpRemoteExists.NoCheck;
+            if(client is AsyncFtpClient ac){
+                await ac.Connect(timeout.Token);
+                status=await ac.UploadStream(source,"/upload.bin",mode,token:timeout.Token);
+                await ac.Disconnect(timeout.Token);
+            }
+            else {
+                var sc=(FtpClient)client;
+                sc.Connect();
+                status=sc.UploadStream(source,"/upload.bin",mode);
+                sc.Disconnect();
+            }
+            await server.Completion.WaitAsync(timeout.Token);
+            Assert.Equal(FtpStatus.Failed,status);
+            Assert.NotNull(observed);
+            Assert.Equal(FtpConnectionState.PendingDisconnect, observed.ConnectionState);
+            Assert.True(observed.Socket.SafeHandle.IsClosed);
+            Assert.False(logger.Failure.Task.IsCompleted,$"status {status}, socket state {observed.ConnectionState}, shutdown handler spent {timer.ElapsedMilliseconds} ms, timeout {observed.ReadTimeout} ms, error { (logger.Failure.Task.IsCompletedSuccessfully ? logger.Failure.Task.Result.GetType().Name : "none") }");
+        }
+
 		private static readonly X509Certificate2 m_serverCertificate = CreateServerCertificate("CN=ftp.example.test");
 		private static readonly X509Certificate2 m_foreignCertificate = CreateServerCertificate("CN=ftp.example.test");
 
@@ -40,6 +124,7 @@ namespace FluentFTP.Tests.Unit {
 			using var server = new LoopbackFtpsServer(m_serverCertificate, m_foreignCertificate, deadline.Token);
 			var client = CreateClient(asynchronous, backend, server.Port);
 			client.ValidateCertificate += (_, e) => e.Accept = IsServerCertificate(e.Certificate);
+			var shutdowns = RecordShutdowns(client);
 
 			var failure = await Record.ExceptionAsync(() => Transfer(client, upload, server.Payload, deadline.Token));
 			await server.Completion.WaitAsync(deadline.Token);
@@ -49,6 +134,7 @@ namespace FluentFTP.Tests.Unit {
 			Assert.NotNull(failure);
 			Assert.IsType<AuthenticationException>(failure);
 			Assert.Empty(server.UploadedBytes);
+			Assert.Empty(shutdowns);
 		}
 
 		[Theory]
@@ -209,6 +295,439 @@ namespace FluentFTP.Tests.Unit {
 			}, validations);
 		}
 
+		// AI-assisted shutdown tests using the same loopback FTPS server.
+		private static List<FtpTlsShutdownContext> RecordShutdowns(BaseFtpClient client) {
+			var calls = new List<FtpTlsShutdownContext>();
+			client.Config.OnTlsUploadShutdown = calls.Add;
+			client.Config.OnTlsUploadShutdownAsync = (context, _) => {
+				calls.Add(context);
+				return Task.CompletedTask;
+			};
+			return calls;
+		}
+
+		[Theory]
+		[InlineData(false)]
+		[InlineData(true)]
+		public async Task TlsShutdownSkipsPlainConnections(bool asynchronous) {
+			List<FtpTlsShutdownContext>? calls = null;
+			await LoopbackTransfer.RunTest(asynchronous, new LoopbackTransfer.TestOptions { Replies = "226 Complete" },
+				async (client, _, token) => {
+					calls = RecordShutdowns(client);
+					var status = client is AsyncFtpClient asyncClient
+						? await asyncClient.UploadBytes(LoopbackTransfer.Payload, "/file", FtpRemoteExists.NoCheck, token: token)
+						: ((FtpClient)client).UploadBytes(LoopbackTransfer.Payload, "/file", FtpRemoteExists.NoCheck);
+					Assert.Equal(FtpStatus.Success, status);
+				});
+			Assert.Empty(calls!);
+		}
+
+		[Theory]
+		[InlineData(false)]
+		[InlineData(true)]
+		public async Task TlsShutdownSkipsControlAndDownloads(bool asynchronous) {
+			using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+			using var server = new LoopbackFtpsServer(m_serverCertificate, m_serverCertificate, deadline.Token);
+			using var client = CreateClient(asynchronous, "SslStream", server.Port);
+			client.ValidateCertificate += (_, e) => e.Accept = IsServerCertificate(e.Certificate);
+			var calls = RecordShutdowns(client);
+
+			Assert.Equal(server.Payload, await Transfer(client, false, server.Payload, deadline.Token));
+			await server.Completion.WaitAsync(deadline.Token);
+			Assert.Empty(calls);
+		}
+
+		[Theory]
+		[InlineData(false)]
+		[InlineData(true)]
+		public Task TlsShutdownPreservesUploadFailureWithQueuedNoop(bool asynchronous) {
+			var options = new LoopbackTransfer.TestOptions {
+				UseTls = true,
+				DataTls = true,
+				Keepalives = 1,
+				Replies = "426 Transfer aborted\r\n200 OK",
+				OnDownloadData = async (data, _, reader, _, token) => {
+					using var tls = new SslStream(data, leaveInnerStreamOpen: true);
+					await tls.AuthenticateAsServerAsync(m_serverCertificate).WaitAsync(token);
+					await tls.ReadExactlyAsync(new byte[LoopbackTransfer.Payload.Length], token);
+					Assert.Equal("NOOP", await reader.ReadLineAsync(token));
+				}
+			};
+			return LoopbackTransfer.RunTest(asynchronous, options, async (client, progress, token) => {
+				var calls = RecordShutdowns(client);
+				var status = client is AsyncFtpClient ac
+					? await ac.UploadBytes(LoopbackTransfer.Payload, "/file", FtpRemoteExists.NoCheck, progress: progress, token: token)
+					: ((FtpClient)client).UploadBytes(LoopbackTransfer.Payload, "/file", FtpRemoteExists.NoCheck, progress: progress.Report);
+				Assert.Equal("STOR /file", Assert.Single(calls).Command);
+				Assert.Equal(FtpStatus.Failed, status);
+				Assert.Equal("426", client.LastReply.Code);
+			});
+		}
+
+		[Fact]
+		public void TlsShutdownCallbacksAreOptionalAndSurviveCloning() {
+			var config = new FtpConfig();
+			Assert.Null(config.OnTlsUploadShutdown);
+			Assert.Null(config.OnTlsUploadShutdownAsync);
+
+			config.OnTlsUploadShutdown = _ => { };
+			config.OnTlsUploadShutdownAsync = (_, _) => Task.CompletedTask;
+			var clone = config.Clone();
+			Assert.Same(config.OnTlsUploadShutdown, clone.OnTlsUploadShutdown);
+			Assert.Same(config.OnTlsUploadShutdownAsync, clone.OnTlsUploadShutdownAsync);
+		}
+
+		[Theory]
+		[InlineData(false)]
+		[InlineData(true)]
+		public async Task TlsShutdownContinuesAfterHandlerAndLoggerThrow(bool asynchronous) {
+			using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+			using var server = new LoopbackFtpsServer(m_serverCertificate, m_serverCertificate, deadline.Token);
+			using var client = CreateClient(asynchronous, "SslStream", server.Port);
+			client.ValidateCertificate += (_, e) => e.Accept = IsServerCertificate(e.Certificate);
+			bool logged = false;
+			client.LegacyLogger = (_, message) => {
+				if (message.Contains("test shutdown failure")) {
+					logged = true;
+					throw new IOException("test logging failure");
+				}
+			};
+			client.Config.OnTlsUploadShutdown = _ => throw new IOException("test shutdown failure");
+			client.Config.OnTlsUploadShutdownAsync = (_, _) => Task.FromException(new IOException("test shutdown failure"));
+			Socket? socket = null;
+			client.Config.OnTlsUploadShutdown += context => socket = context.Socket;
+			client.Config.OnTlsUploadShutdownAsync += (context, _) => {
+				socket = context.Socket;
+				return Task.CompletedTask;
+			};
+
+			await Transfer(client, true, server.Payload, deadline.Token);
+			await server.Completion.WaitAsync(deadline.Token);
+			Assert.Equal(server.Payload, server.UploadedBytes);
+			Assert.True(logged);
+			Assert.NotNull(socket);
+			Assert.True(socket.SafeHandle.IsClosed);
+		}
+
+		[Theory]
+		[InlineData(false, "SslStream")]
+		[InlineData(true, "SslStream")]
+		[InlineData(false, "BouncyCastle")]
+		[InlineData(true, "BouncyCastle")]
+		public async Task TlsShutdownRunsOnlyForSslStreamAndCannotPreventCleanup(bool asynchronous, string backend) {
+			using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+			using var server = new LoopbackFtpsServer(m_serverCertificate, m_serverCertificate, deadline.Token);
+			var client = CreateClient(asynchronous, backend, server.Port);
+			client.Config.DataConnectionReadTimeout = 4321;
+			client.ValidateCertificate += (_, e) => e.Accept = IsServerCertificate(e.Certificate);
+			var calls = new List<FtpTlsShutdownContext>();
+			bool transferMode = false;
+
+			void Shutdown(FtpTlsShutdownContext context) {
+				calls.Add(context);
+				transferMode = !client.Status.NoopDaemonCmdMode;
+				throw new IOException("Test failure during data shutdown");
+			}
+
+			if (asynchronous) {
+				client.Config.OnTlsUploadShutdownAsync = async (context, token) => {
+					await Task.Yield();
+					Shutdown(context);
+				};
+			}
+			else {
+				client.Config.OnTlsUploadShutdown = Shutdown;
+			}
+
+			await Transfer(client, true, server.Payload, deadline.Token);
+			await server.Completion.WaitAsync(deadline.Token);
+			Assert.Equal(server.Payload, server.UploadedBytes);
+			if (backend == "BouncyCastle") {
+				Assert.Empty(calls);
+				return;
+			}
+
+			Assert.True(transferMode);
+			Assert.True(client.Status.NoopDaemonCmdMode);
+			var data = Assert.Single(calls);
+			Assert.Equal("STOR /upload.bin", data.Command);
+			Assert.Equal(4321, data.ReadTimeout);
+			Assert.Equal(FtpConnectionState.Connected, data.ConnectionState);
+			Assert.All(calls, context => {
+				Assert.Equal(SslProtocols.Tls12, context.SslProtocol);
+				Assert.True(context.Socket.SafeHandle.IsClosed);
+			});
+		}
+
+		[Fact]
+		public async Task TlsShutdownPreservesPendingDisconnectOnAppend() {
+			using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+			using var server = new LoopbackFtpsServer(m_serverCertificate, m_serverCertificate, deadline.Token);
+			using var client = (FtpClient)CreateClient(false, "SslStream", server.Port);
+			client.ValidateCertificate += (_, e) => e.Accept = IsServerCertificate(e.Certificate);
+			var calls = new List<FtpTlsShutdownContext>();
+			client.Config.OnTlsUploadShutdown = calls.Add;
+
+			client.Connect();
+			using (var stream = (FtpDataStream)client.OpenAppend("/upload.bin", FtpDataType.Binary, -1)) {
+				// Preserve the state that the caller set before closing the data connection.
+				stream.ConnectionState = FtpConnectionState.PendingDisconnect;
+				stream.Close();
+			}
+			var data = Assert.Single(calls);
+			Assert.Equal("APPE /upload.bin", data.Command);
+			Assert.Equal(FtpConnectionState.PendingDisconnect, data.ConnectionState);
+			client.Disconnect();
+			await server.Completion.WaitAsync(deadline.Token);
+		}
+
+		private sealed class CancelOnProgress : IProgress<FtpProgress> {
+			private readonly CancellationTokenSource m_cancel;
+			public CancelOnProgress(CancellationTokenSource cancel) => m_cancel = cancel;
+			public void Report(FtpProgress progress) => m_cancel.Cancel();
+		}
+
+		// These loopback tests only depend on platform TLS support, even when Docker tests are skipped.
+		private static string? Tls13SkipReason =>
+			OperatingSystem.IsMacOS() || (OperatingSystem.IsWindows() && !OperatingSystem.IsWindowsVersionAtLeast(10, build: 20348))
+				? "This system does not support TLS 1.3" : null;
+
+		private sealed class Tls13FactAttribute : FactAttribute {
+			public Tls13FactAttribute() => Skip = Tls13SkipReason;
+		}
+
+		private sealed class Tls13TheoryAttribute : TheoryAttribute {
+			public Tls13TheoryAttribute() => Skip = Tls13SkipReason;
+		}
+
+		[Tls13Fact]
+		public Task TlsShutdownPreservesCancellationDuringUpload() =>
+			AssertTransferCancellation(cancelDuringUpload: true);
+
+		[Fact]
+		public Task TlsShutdownPreservesCancellationOnClose() =>
+			AssertTransferCancellation(cancelDuringUpload: false);
+
+		private static async Task AssertTransferCancellation(bool cancelDuringUpload) {
+			using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+			using var cancel = new CancellationTokenSource();
+			var protocol = cancelDuringUpload ? SslProtocols.Tls13 : SslProtocols.Tls12;
+			using var server = new LoopbackFtpsServer(m_serverCertificate, m_serverCertificate, deadline.Token, protocol);
+			await using var client = (AsyncFtpClient)CreateClient(true, "SslStream", server.Port);
+			client.ValidateCertificate += (_, e) => e.Accept = IsServerCertificate(e.Certificate);
+			client.Config.SslProtocols = protocol;
+			client.Config.TransferChunkSize = 4096;
+			var calls = new List<(FtpTlsShutdownContext Context, CancellationToken Token)>();
+			Examples.TlsUploadShutdown.Enable(client.Config);
+			client.Config.OnTlsUploadShutdownAsync += (context, token) => {
+				calls.Add((context, token));
+				return Task.CompletedTask;
+			};
+
+			await client.Connect(deadline.Token);
+			if (cancelDuringUpload) {
+				await Assert.ThrowsAnyAsync<OperationCanceledException>(() => client.UploadBytes(server.Payload, "/upload.bin",
+					FtpRemoteExists.NoCheck, progress: new CancelOnProgress(cancel), token: cancel.Token));
+			}
+			else {
+				var stream = (FtpDataStream)await client.OpenWrite("/upload.bin", FtpDataType.Binary, -1, deadline.Token);
+				cancel.Cancel();
+				await Assert.ThrowsAnyAsync<OperationCanceledException>(async () => await stream.CloseAsync(cancel.Token));
+			}
+			await server.Completion.WaitAsync(deadline.Token);
+			Assert.True(cancel.IsCancellationRequested);
+			var call = Assert.Single(calls);
+			Assert.Equal(cancel.Token, call.Token);
+			Assert.True(call.Context.Socket.SafeHandle.IsClosed);
+			Assert.DoesNotContain("QUIT", server.Commands);
+		}
+
+		[Fact]
+		public async Task TlsShutdownNeverPassesClosedSocketAfterReplyTimeout() {
+			using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+			using var server = new LoopbackFtpsServer(m_serverCertificate, m_serverCertificate, deadline.Token);
+			using var client = (AsyncFtpClient)CreateClient(true, "SslStream", server.Port);
+			client.ValidateCertificate += (_, e) => e.Accept = IsServerCertificate(e.Certificate);
+			var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+			server.AfterUpload = (_, token) => release.Task.WaitAsync(token);
+			var calls = new List<bool>();
+			client.Config.OnTlsUploadShutdownAsync = (context, _) => {
+				calls.Add(context.Socket.SafeHandle.IsClosed);
+				return Task.CompletedTask;
+			};
+
+			await client.Connect(deadline.Token);
+			client.Config.ReadTimeout = 500;
+			try {
+				var error = await Assert.ThrowsAsync<FtpException>(() => client.UploadBytes(server.Payload, "/upload.bin",
+					FtpRemoteExists.NoCheck, token: deadline.Token));
+				Assert.IsType<TimeoutException>(error.InnerException);
+			}
+			finally {
+				release.TrySetResult();
+			}
+			await server.Completion.WaitAsync(deadline.Token);
+			// The data callback only receives a live socket.
+			Assert.Single(calls);
+			Assert.All(calls, closed => Assert.False(closed));
+		}
+
+		[Fact]
+		public async Task TlsShutdownSkipsUploadSocketAlreadyClosedToInterruptRead() {
+			using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+			using var server = new LoopbackFtpsServer(m_serverCertificate, m_serverCertificate, deadline.Token);
+			using var client = (AsyncFtpClient)CreateClient(true, "SslStream", server.Port);
+			client.ValidateCertificate += (_, e) => e.Accept = IsServerCertificate(e.Certificate);
+			var calls = new List<FtpTlsShutdownContext>();
+			client.Config.OnTlsUploadShutdown = calls.Add;
+
+			await client.Connect(deadline.Token);
+			var stream = (FtpDataStream)await client.OpenWrite("/upload.bin", FtpDataType.Binary, -1, deadline.Token);
+			// Older targets use this helper to interrupt an in-flight read.
+			var disposeSocket = typeof(FtpSocketStream).GetMethod("DisposeSocket", BindingFlags.Instance | BindingFlags.NonPublic);
+			Assert.NotNull(disposeSocket);
+			disposeSocket.Invoke(stream, null);
+			Record.Exception(stream.Close);
+			Assert.True(stream.IsDisposed);
+			await client.Disconnect(deadline.Token);
+			await server.Completion.WaitAsync(deadline.Token);
+			Assert.Empty(calls);
+		}
+
+		private sealed class ShutdownLogger : IFtpLogger {
+			public readonly TaskCompletionSource<Exception> Failure = new TaskCompletionSource<Exception>(TaskCreationOptions.RunContinuationsAsynchronously);
+
+			public void Log(FtpLogEntry entry) {
+				if (entry.Message == "TLS shutdown callback failed") {
+					Failure.TrySetResult(entry.Exception);
+				}
+			}
+		}
+
+		// Keep data queued past the async client's 100 ms pause before closing.
+		[Tls13Theory]
+		[InlineData(false, FtpRemoteExists.NoCheck)]
+		[InlineData(true, FtpRemoteExists.NoCheck)]
+		[InlineData(false, FtpRemoteExists.AddToEndNoCheck)]
+		[InlineData(true, FtpRemoteExists.AddToEndNoCheck)]
+		public async Task TlsShutdownCallbackCompletesTls13Upload(bool asynchronous, FtpRemoteExists mode) {
+			using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+			using var server = new LoopbackFtpsServer(m_serverCertificate, m_serverCertificate, deadline.Token,
+				SslProtocols.Tls13, uploadReadDelay: 500);
+			using var client = CreateClient(asynchronous, "SslStream", server.Port);
+			client.Config.SslProtocols = SslProtocols.Tls13;
+			client.ValidateCertificate += (_, e) => e.Accept = IsServerCertificate(e.Certificate);
+			var logger = new ShutdownLogger();
+			client.Logger = logger;
+			Examples.TlsUploadShutdown.Enable(client.Config);
+			var calls = new List<FtpTlsShutdownContext>();
+			client.Config.OnTlsUploadShutdown += calls.Add;
+			client.Config.OnTlsUploadShutdownAsync += (context, _) => {
+				calls.Add(context);
+				return Task.CompletedTask;
+			};
+
+			var payload = RandomNumberGenerator.GetBytes(70000);
+			FtpStatus status;
+			if (client is AsyncFtpClient asyncClient) {
+				await asyncClient.Connect(deadline.Token);
+				status = await asyncClient.UploadBytes(payload, "/upload.bin", mode, token: deadline.Token);
+				await asyncClient.Disconnect(deadline.Token);
+			}
+			else {
+				var syncClient = (FtpClient)client;
+				syncClient.Connect();
+				status = syncClient.UploadBytes(payload, "/upload.bin", mode);
+				syncClient.Disconnect();
+			}
+
+			await server.Completion.WaitAsync(deadline.Token);
+			Assert.False(logger.Failure.Task.IsCompleted);
+			Assert.Contains(mode == FtpRemoteExists.NoCheck ? "STOR /upload.bin" : "APPE /upload.bin", server.Commands);
+			Assert.Equal(FtpStatus.Success, status);
+			Assert.Equal(payload, server.UploadedBytes);
+			var call = Assert.Single(calls);
+			Assert.Equal(mode == FtpRemoteExists.NoCheck ? "STOR /upload.bin" : "APPE /upload.bin", call.Command);
+			Assert.Equal(SslProtocols.Tls13, call.SslProtocol);
+			Assert.True(call.Socket.SafeHandle.IsClosed);
+		}
+
+		[Tls13Theory]
+		[InlineData(false, "stall")]
+		[InlineData(true, "stall")]
+		[InlineData(false, "trickle")]
+		[InlineData(true, "trickle")]
+		[InlineData(true, "cancel")]
+		public async Task TlsShutdownUploadDrainStopsBeforePeerCloses(bool asynchronous, string peer) {
+			using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+			using var cancel = CancellationTokenSource.CreateLinkedTokenSource(deadline.Token);
+			using var server = new LoopbackFtpsServer(m_serverCertificate, m_serverCertificate, deadline.Token, SslProtocols.Tls13);
+			using var client = CreateClient(asynchronous, "SslStream", server.Port);
+			client.ValidateCertificate += (_, e) => e.Accept = IsServerCertificate(e.Certificate);
+			client.Config.SslProtocols = SslProtocols.Tls13;
+			client.Config.DataConnectionReadTimeout = peer == "cancel" ? 10000 : 400;
+			Examples.TlsUploadShutdown.Enable(client.Config);
+
+			// Hold the peer open until the drain times out or observes caller cancellation.
+			var logger = new ShutdownLogger();
+			client.Logger = logger;
+			server.AfterUpload = async (connection, token) => {
+				var buffer = new byte[1];
+				// Wait for the example's TCP half-close after TLS close_notify.
+				Assert.Equal(0, await connection.ReadAsync(buffer, token));
+				if (peer == "cancel") {
+					cancel.Cancel();
+				}
+
+				var finished = logger.Failure.Task.WaitAsync(TimeSpan.FromSeconds(4), token);
+				if (peer == "trickle") {
+					while (!finished.IsCompleted && !logger.Failure.Task.IsCompleted) {
+						try {
+							await connection.WriteAsync(buffer, token);
+						}
+						catch (IOException ex) when (logger.Failure.Task.IsCompletedSuccessfully &&
+							ex.InnerException is SocketException socket &&
+							socket.SocketErrorCode is SocketError.ConnectionReset or SocketError.ConnectionAborted or SocketError.Shutdown) {
+							// The client closed after reporting the drain timeout, during this last write.
+							break;
+						}
+						await Task.Delay(40, token);
+					}
+				}
+				await finished;
+			};
+
+			if (client is AsyncFtpClient asyncClient) {
+				await asyncClient.Connect(deadline.Token);
+				var upload = asyncClient.UploadBytes(server.Payload, "/upload.bin", FtpRemoteExists.NoCheck, token: cancel.Token);
+				if (peer == "cancel") {
+					await Assert.ThrowsAnyAsync<OperationCanceledException>(() => upload);
+				}
+				else {
+					Assert.Equal(FtpStatus.Success, await upload);
+				}
+				await asyncClient.Disconnect(deadline.Token);
+			}
+			else {
+				var syncClient = (FtpClient)client;
+				syncClient.Connect();
+				Assert.Equal(FtpStatus.Success, syncClient.UploadBytes(server.Payload, "/upload.bin", FtpRemoteExists.NoCheck));
+				syncClient.Disconnect();
+			}
+			await server.Completion.WaitAsync(deadline.Token);
+			var failure = await logger.Failure.Task.WaitAsync(deadline.Token);
+			if (asynchronous) {
+				Assert.IsAssignableFrom<OperationCanceledException>(failure);
+			}
+			else if (failure is SocketException socketError) {
+				Assert.Equal(SocketError.TimedOut, socketError.SocketErrorCode);
+			}
+			else {
+				Assert.IsType<TimeoutException>(failure);
+			}
+			Assert.Equal(server.Payload, server.UploadedBytes);
+		}
+
 		private static bool IsServerCertificate(X509Certificate certificate) =>
 			HashOf(certificate) == m_serverCertificate.GetCertHashString(HashAlgorithmName.SHA256);
 
@@ -323,20 +842,25 @@ namespace FluentFTP.Tests.Unit {
 		}
 
 		/// <summary>
-		/// Serves one implicit FTPS control connection. Each RETR or STOR is carried over an EPSV data
+		/// Serves one implicit FTPS control connection. Each RETR, STOR or APPE uses an EPSV data
 		/// connection on which the server authenticates with the configured data certificate.
 		/// </summary>
 		private sealed class LoopbackFtpsServer : IDisposable {
 			private readonly TcpListener m_listener = new TcpListener(IPAddress.Loopback, 0);
 			private readonly X509Certificate2 m_controlCertificate;
 			private readonly X509Certificate2 m_dataCertificate;
+			private readonly SslProtocols m_protocol;
+			private readonly int m_uploadReadDelay;
 			private readonly MemoryStream m_uploaded = new MemoryStream();
 			private readonly List<string> m_commands = new List<string>();
 			private TcpListener? m_dataListener;
 
-			internal LoopbackFtpsServer(X509Certificate2 controlCertificate, X509Certificate2 dataCertificate, CancellationToken token) {
+			internal LoopbackFtpsServer(X509Certificate2 controlCertificate, X509Certificate2 dataCertificate, CancellationToken token,
+				SslProtocols protocol = SslProtocols.Tls12, int uploadReadDelay = 0) {
 				m_controlCertificate = controlCertificate;
 				m_dataCertificate = dataCertificate;
+				m_protocol = protocol;
+				m_uploadReadDelay = uploadReadDelay;
 				m_listener.Start();
 				Completion = Task.Run(() => Serve(token));
 			}
@@ -344,6 +868,7 @@ namespace FluentFTP.Tests.Unit {
 			internal byte[] Payload { get; } = RandomNumberGenerator.GetBytes(32769); // Cross TLS record boundaries.
 			internal int Port => ((IPEndPoint)m_listener.LocalEndpoint).Port;
 			internal Task Completion { get; }
+			internal Func<NetworkStream, CancellationToken, Task>? AfterUpload { get; set; }
 			internal bool DataHandshakeSucceeded { get; private set; }
 			internal byte[] UploadedBytes {
 				get {
@@ -360,9 +885,9 @@ namespace FluentFTP.Tests.Unit {
 				}
 			}
 
-			private static SslServerAuthenticationOptions Options(X509Certificate2 certificate) => new SslServerAuthenticationOptions {
+			private SslServerAuthenticationOptions Options(X509Certificate2 certificate) => new SslServerAuthenticationOptions {
 				ServerCertificate = certificate,
-				EnabledSslProtocols = SslProtocols.Tls12,
+				EnabledSslProtocols = m_protocol,
 			};
 
 			private async Task<SslStream?> AuthenticateControl(Stream stream, CancellationToken token) {
@@ -400,13 +925,18 @@ namespace FluentFTP.Tests.Unit {
 						switch (verb) {
 							case "EPSV":
 								m_dataListener = new TcpListener(IPAddress.Loopback, 0);
+								if (m_uploadReadDelay > 0) {
+									// Keep part of the upload in the client's send buffer until the server starts reading.
+									m_dataListener.Server.ReceiveBufferSize = 8192;
+								}
 								m_dataListener.Start();
 								await writer.WriteLineAsync($"229 Entering Extended Passive Mode (|||{((IPEndPoint)m_dataListener.LocalEndpoint).Port}|)");
 								break;
 							case "RETR":
 							case "STOR":
+							case "APPE":
 								await writer.WriteLineAsync("150 Opening data connection");
-								var transferred = await ServeData(verb == "STOR", token);
+								var transferred = await ServeData(verb != "RETR", token);
 								await writer.WriteLineAsync(transferred ? "226 Transfer complete" : "426 Data connection TLS negotiation failed");
 								break;
 							case "QUIT":
@@ -427,7 +957,7 @@ namespace FluentFTP.Tests.Unit {
 			}
 
 			private async Task<bool> ServeData(bool upload, CancellationToken token) {
-				var listener = m_dataListener ?? throw new InvalidOperationException("RETR/STOR without EPSV.");
+				var listener = m_dataListener ?? throw new InvalidOperationException("Data transfer without EPSV.");
 				m_dataListener = null;
 				try {
 					using var peer = await listener.AcceptTcpClientAsync(token);
@@ -442,12 +972,18 @@ namespace FluentFTP.Tests.Unit {
 
 					try {
 						if (upload) {
+							if (m_uploadReadDelay > 0) {
+								await Task.Delay(m_uploadReadDelay, token);
+							}
 							var buffer = new byte[8192];
 							int read;
 							while ((read = await tls.ReadAsync(buffer, token)) > 0) {
 								lock (m_uploaded) {
 									m_uploaded.Write(buffer, 0, read);
 								}
+							}
+							if (AfterUpload != null) {
+								await AfterUpload(peer.GetStream(), token);
 							}
 						}
 						else {

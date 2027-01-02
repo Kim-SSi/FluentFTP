@@ -68,7 +68,7 @@ namespace FluentFTP {
 				await ((IInternalFtpClient)this).DisconnectInternal(token); 
 			}
 
-			if (m_stream == null || IsConnected) {
+			if (m_stream == null || m_stream.IsDisposed || IsConnected) {
 				m_stream = new FtpSocketStream(this);
 				m_stream.ValidateCertificate += new FtpSocketStreamSslValidation(FireValidateCertficate);
 			}
@@ -80,6 +80,7 @@ namespace FluentFTP {
 			m_capabilities ??= new List<FtpCapability>();
 
 			Status.Reset(reConnect);
+			ResetTransferState();
 			m_stream.SslSessionLength = 0;
 
 			// the certificate pinned for data connections belongs to the previous control connection
@@ -263,7 +264,6 @@ namespace FluentFTP {
 					Status.NoopDaemonTask = Task.Factory.StartNew(() => { NoopDaemon(Status.NoopDaemonTokenSource.Token); }, Status.NoopDaemonTokenSource.Token);
 				}
 				Status.NoopDaemonEnable = true;
-				Status.NoopDaemonCmdMode = true;
 				LogWithPrefix(FtpTraceLevel.Verbose, "NoopDaemon enabled");
 			}
 		}
