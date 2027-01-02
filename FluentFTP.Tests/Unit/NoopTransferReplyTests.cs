@@ -66,6 +66,118 @@ namespace FluentFTP.Tests.Unit {
 				RunBasicTransfer(true, upload, replies, expected, keepalives, keepalive);
 		}
 
+		public class UploadCancellation {
+			// Disposal starts after GetTransferReplyAsync has acquired the daemon semaphore.
+			private static bool IsDataStreamDisposal(string message) =>
+				message.Contains("Disposing(async)") && message.Contains("FtpSocketStream(data)");
+
+			[Fact]
+			public Task CancellationDuringDisposalPropagatesWithConnectedControl() =>
+				RunTest(true, new TestOptions { ExpectReconnect = true }, async (client, _, token) => {
+					using var caller = CancellationTokenSource.CreateLinkedTokenSource(token);
+					client.LegacyLogger = (_, message) => {
+						if (IsDataStreamDisposal(message)) caller.Cancel();
+					};
+					await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
+						((AsyncFtpClient)client).UploadBytes(Payload, "/file", FtpRemoteExists.NoCheck, token: caller.Token));
+					Assert.True(caller.IsCancellationRequested);
+					Assert.False(client.IsConnected);
+				});
+
+			[Theory]
+			[InlineData(0)]
+			[InlineData(8)]
+			public Task MissingDownloadReplyHonoursCancellation(int stop) =>
+				RunTest(true, new TestOptions {
+					Keepalives = 1,
+					CloseAfterTransfer = true,
+					ExpectReconnect = true,
+					OnDownloadData = async (data, _, reader, writer, token) => {
+						Assert.Equal("NOOP", await reader.ReadLineAsync(token));
+						((NetworkStream)writer.BaseStream).Socket.Close(0);
+						await data.WriteAsync(Payload, token);
+					}
+				}, async (client, _, token) => {
+					using var lost = new ManualResetEventSlim();
+					using var caller = CancellationTokenSource.CreateLinkedTokenSource(token);
+					client.LegacyLogger = (_, message) => {
+						if (message.Contains("Indicating connection lost (NoopDaemon)")) lost.Set();
+						if (IsDataStreamDisposal(message)) caller.Cancel();
+					};
+					var error = await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
+						DownloadBytes(client, caller.Token, new UploadProgress(lost, token), stop));
+					Assert.Equal(caller.Token, error.CancellationToken);
+				});
+
+			[Theory]
+			[InlineData(false)]
+			[InlineData(true)]
+			public Task MissingReplyAfterControlLossHonoursCancellation(bool cancel) =>
+				RunTest(true, new TestOptions {
+					Keepalives = 1,
+					CloseAfterTransfer = true,
+					ExpectReconnect = true,
+					OnDownloadData = async (data, _, reader, writer, token) => {
+						// Reset control after one queued NOOP so the next active write fails.
+						Assert.Equal("NOOP", await reader.ReadLineAsync(token));
+						((NetworkStream)writer.BaseStream).Socket.Close(0);
+						using var received = new MemoryStream();
+						await data.CopyToAsync(received, token);
+						Assert.Equal(Payload, received.ToArray());
+					}
+				}, async (client, _, token) => {
+					using var lost = new ManualResetEventSlim();
+					using var caller = CancellationTokenSource.CreateLinkedTokenSource(token);
+					var control = ((IInternalFtpClient)client).GetBaseStream();
+					FtpConnectionState? stateAtDisposal = null;
+					client.LegacyLogger = (_, message) => {
+						if (message.Contains("Indicating connection lost (NoopDaemon)")) {
+							lost.Set();
+						}
+						if (IsDataStreamDisposal(message)) {
+							stateAtDisposal = control.ConnectionState;
+							if (cancel) caller.Cancel();
+						}
+					};
+
+					var upload = ((AsyncFtpClient)client).UploadBytes(Payload, "/file", FtpRemoteExists.NoCheck,
+						progress: new UploadProgress(lost, token), token: caller.Token);
+					if (cancel) {
+						var error = await Assert.ThrowsAnyAsync<OperationCanceledException>(() => upload);
+						Assert.Equal(caller.Token, error.CancellationToken);
+					}
+					else {
+						Assert.Equal(FtpStatus.Failed, await upload);
+					}
+					Assert.Equal(FtpConnectionState.PendingDisconnect, stateAtDisposal);
+					Assert.Null(client.LastReply.Code);
+					Assert.True(control.IsDisposed);
+					Assert.True(client.Status.NoopDaemonCmdMode);
+					Assert.Equal(0, client.Status.NoopDaemonAnyNoops);
+				});
+
+			[Theory]
+			[InlineData("426", FtpStatus.Failed)]
+			[InlineData("550", FtpStatus.Failed)]
+			[InlineData("226", FtpStatus.Success)]
+			public Task CancellationAfterFinalReplyPreservesResult(string code, FtpStatus expected) =>
+				RunTest(true, new TestOptions {
+					Keepalives = 1,
+					Replies = code + " Result\r\n200 OK"
+				}, async (client, progress, token) => {
+					using var caller = CancellationTokenSource.CreateLinkedTokenSource(token);
+					client.LegacyLogger = (_, message) => {
+						if (message.Contains("Response: " + code)) caller.Cancel();
+					};
+					var status = await ((AsyncFtpClient)client).UploadBytes(Payload, "/file", FtpRemoteExists.NoCheck,
+						progress: progress, token: caller.Token);
+					Assert.True(caller.IsCancellationRequested);
+					Assert.Equal(expected, status);
+					Assert.Equal(code, client.LastReply.Code);
+					Assert.True(client.IsConnected);
+				});
+		}
+
 		public class DelayedCompletionSync {
 			[Fact]
 			public Task SucceedsBeyondTenSeconds() => RunDelayedCompletion(false);

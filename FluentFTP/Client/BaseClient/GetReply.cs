@@ -622,6 +622,10 @@ namespace FluentFTP.Client.BaseClient {
 				FinishTransferReply();
 			}
 
+			// A lost connection can skip the cancellable read. Keep any explicit server verdict.
+			if (reply.Code == null) {
+				token.ThrowIfCancellationRequested();
+			}
 			return reply;
 		}
 

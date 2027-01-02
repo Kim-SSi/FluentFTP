@@ -624,7 +624,7 @@ namespace FluentFTP {
 
 					// token for Cancellation triggered and caused the exception
 					if (token.IsCancellationRequested) {
-						throw new OperationCanceledException("Cancelled read from socket stream");
+						throw new OperationCanceledException("Cancelled read from socket stream", token);
 					}
 
 					// token for Timeout triggered and caused the exception
@@ -666,7 +666,7 @@ namespace FluentFTP {
 
 					// token for Cancellation triggered and caused the exception
 					if (token.IsCancellationRequested) {
-						throw new OperationCanceledException("Cancelled read from socket stream");
+						throw new OperationCanceledException("Cancelled read from socket stream", token);
 					}
 
 					// token for Timeout triggered and caused the exception

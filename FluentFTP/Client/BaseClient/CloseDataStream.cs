@@ -77,6 +77,7 @@ namespace FluentFTP.Client.BaseClient {
 				if (!IsConnected) {
 					var pending = Status.NoopDaemonAnyNoops > 0;
 					await AbandonTransferAsync(stream);
+					token.ThrowIfCancellationRequested();
 					if (pending) {
 						throw new FtpCommandException(null, "Lost the control connection before receiving the transfer reply.");
 					}
