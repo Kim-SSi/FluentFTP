@@ -22,6 +22,19 @@ namespace FluentFTP.Tests.Unit {
 		private sealed class EstimatedSizeServer : FluentFTP.Servers.FtpBaseServer {
 			public override bool AlwaysReadToEnd(string remotePath) => true;
 		}
+		public int ResetAfter { get; set; }
+		public bool ChangeTypeDuringTransfer { get; set; }
+		private readonly TaskCompletionSource m_saved = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+		private sealed class Sink : MemoryStream {
+			private readonly LoopbackDownload m_server;
+			public Sink(LoopbackDownload server) => m_server = server;
+			public override void Write(byte[] buffer, int offset, int count) {
+				base.Write(buffer, offset, count);
+				if (Length >= m_server.ResetAfter) m_server.m_saved.TrySetResult();
+			}
+		}
+
 		public int? Size { get; set; }
 
 		public async Task<byte[]?> Run(bool asynchronous, long restart, long stop = 0, bool progress = false) {
@@ -34,7 +47,12 @@ namespace FluentFTP.Tests.Unit {
 			client.Config.DataConnectionType = FtpDataConnectionType.EPSV;
 			client.Config.DisconnectWithQuit = false;
 			client.Config.ReadTimeout = 3000;
-			using var sink = new MemoryStream();
+			if (ChangeTypeDuringTransfer) {
+				client.Config.Noop = true;
+				client.Config.NoopInterval = 1000;
+				client.Config.NoopActiveCommands = new List<string> { "TYPE A" };
+			}
+			using var sink = new Sink(this);
 			bool ok = false;
 			if (client is AsyncFtpClient ac) {
 				await ac.Connect(token);
@@ -89,6 +107,7 @@ namespace FluentFTP.Tests.Unit {
 			using var writer = new StreamWriter(control, Encoding.ASCII) { NewLine = "\r\n", AutoFlush = true };
 			await writer.WriteLineAsync("220 Ready");
 			int offset = 0;
+			bool ascii = false;
 			NetworkStream? data = null;
 			try {
 				while (await reader.ReadLineAsync().WaitAsync(token) is string command) {
@@ -99,7 +118,11 @@ namespace FluentFTP.Tests.Unit {
 						case "SYST": await writer.WriteLineAsync("215 UNIX Type: L8"); break;
 						case "PWD": await writer.WriteLineAsync("257 \"/\""); break;
 						case "FEAT": await writer.WriteLineAsync("211-Features\r\n SIZE\r\n211 End"); break;
-						case "SIZE": await writer.WriteLineAsync(Size.HasValue ? $"213 {Size}" : "550 No size"); break;
+						case "TYPE":
+							ascii = command == "TYPE A";
+							await writer.WriteLineAsync("200 OK");
+							break;
+						case "SIZE": await writer.WriteLineAsync(ascii ? "213 4" : Size.HasValue ? $"213 {Size}" : "550 No size"); break;
 						case "EPSV":
 							await writer.WriteLineAsync("229 Entering Extended Passive Mode (|||12345|)");
 							data = new NetworkStream(await listener.AcceptAsync(token), ownsSocket: true);
@@ -116,7 +139,20 @@ namespace FluentFTP.Tests.Unit {
 							break;
 						case "RETR":
 							await writer.WriteLineAsync("150 Opening data connection");
-							await data!.WriteAsync(Payload.AsMemory(offset), token);
+							if (ResetAfter > 0) {
+								await data!.WriteAsync(Payload.AsMemory(0, ResetAfter), token);
+								await m_saved.Task.WaitAsync(token);
+								if (ChangeTypeDuringTransfer) {
+									Assert.Equal("TYPE A", await reader.ReadLineAsync().WaitAsync(token));
+									ascii = true;
+									await writer.WriteLineAsync("200 OK");
+								}
+								data.Socket.Close(0);
+								ResetAfter = 0;
+							}
+							else {
+								await data!.WriteAsync(Payload.AsMemory(offset), token);
+							}
 							data.Dispose();
 							await writer.WriteLineAsync("226 Complete");
 							break;

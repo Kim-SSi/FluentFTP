@@ -212,6 +212,14 @@ namespace FluentFTP {
 							sw.Stop();
 							throw;
 						}
+						// The file may have changed between the original SIZE and the resumed RETR.
+						if (Config.DownloadDataType == FtpDataType.Binary && !alwaysReadToEnd && downStream.Length > 0) {
+							remoteSize = downStream.Length;
+							fileLen = stopPosition > 0 && stopPosition < remoteSize ? stopPosition : remoteSize;
+							if (offset > fileLen || (offset == fileLen && !reply.Success)) throw new EndOfStreamException("Remote file changed while resuming download");
+							readToEnd = false;
+							progressSize = (readLimit > 0 ? readLimit : fileLen) - restartPosition;
+						}
 					}
 					catch (TimeoutException) {
 						var reply = GetTransferReply((FtpDataStream)downStream, allowMissing: true);
@@ -346,8 +354,17 @@ namespace FluentFTP {
 					}
 					LogWithPrefix(FtpTraceLevel.Info, "Attempting download resume from offset " + offset);
 
-					// create and return a new stream starting at the current remotePosition
-					downStream = OpenDownloadStream(remotePath, 0, offset);
+					if (IsProxy()) {
+						downStream = OpenDownloadStream(remotePath, 0, offset);
+					}
+					else {
+						using var setup = BeginDataStreamSetup();
+						SetDataType(Config.DownloadDataType);
+						bool authoritativeSize = Config.DownloadDataType == FtpDataType.Binary && ServerHandler?.AlwaysReadToEnd(remotePath) != true;
+						long currentSize = authoritativeSize ? GetFileSize(remotePath) : -1;
+						if (currentSize >= 0 && offset > 0 && offset >= currentSize) return false;
+						downStream = OpenDownloadStream(remotePath, currentSize > 0 ? currentSize : -1, offset);
+					}
 					return true;
 				}
 			}

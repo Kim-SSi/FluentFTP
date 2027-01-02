@@ -112,6 +112,33 @@ namespace FluentFTP.Tests.Unit {
 			});
 
 		[Theory]
+		[InlineData(false, false)]
+		[InlineData(true, false)]
+		[InlineData(false, true)]
+		[InlineData(true, true)]
+		public async Task PrematureEofWithKnownLengthResumesOrFails(bool asynchronous, bool canResume) {
+			bool resumed = false;
+			await RunTest(asynchronous, new TestOptions {
+				SizeResponse = Payload.Length,
+				OnRest = (offset, w) => {
+					Assert.False(resumed);
+					Assert.Equal(4, offset);
+					resumed = true;
+					return w.WriteLineAsync("350 Restarting");
+				},
+				OnDownloadData = async (data, _, _, _, token) => {
+					if (!resumed) await data.WriteAsync(Payload.AsMemory(0, 4), token);
+					else if (canResume) await data.WriteAsync(Payload.AsMemory(4), token);
+				},
+				OnAfterData = (w, _, _) => w.WriteLineAsync(canResume && resumed ? "226 Complete" : "426 Aborted")
+			}, async (client, progress, token) => {
+				Assert.Equal(canResume ? Payload : null, await DownloadBytes(client, token, progress: progress));
+				Assert.Equal(canResume ? "226" : "426", client.LastReply.Code);
+			});
+			Assert.True(resumed);
+		}
+
+		[Theory]
 		[InlineData(false, 0, "226")]
 		[InlineData(true, 0, "226")]
 		[InlineData(false, 0, "250")]
@@ -136,6 +163,356 @@ namespace FluentFTP.Tests.Unit {
 				Assert.Equal(code, client.LastReply.Code);
 			});
 			Assert.False(resumed);
+		}
+
+		[Theory]
+		[InlineData(false, false, "426")]
+		[InlineData(true, false, "426")]
+		[InlineData(false, true, "226")]
+		[InlineData(true, true, "226")]
+		public async Task DownloadRecoversAfterTcpReset(bool asynchronous, bool unknownSize, string replyCode) {
+			bool resumed = false;
+			bool queriedSize = false;
+			using var wrotePrefix = new ManualResetEventSlim(false);
+			await RunTest(asynchronous, new TestOptions {
+				SizeResponse = unknownSize ? null : Payload.Length,
+				OnSize = () => queriedSize = true,
+				OnRest = (offset, w) => {
+					Assert.Equal(4, offset);
+					resumed = true;
+					return w.WriteLineAsync("350 Restarting");
+				},
+				OnDownloadData = async (data, socket, _, _, token) => {
+					if (!resumed) {
+						await data.WriteAsync(Payload.AsMemory(0, 4), token);
+						wrotePrefix.Wait(token);
+						socket.LingerState = new LingerOption(true, 0);
+					}
+					else {
+						await data.WriteAsync(Payload.AsMemory(4), token);
+					}
+				},
+				OnAfterData = (w, _, _) => w.WriteLineAsync(resumed ? "226 Complete" : replyCode + " Result")
+			}, async (client, progress, token) => {
+				using var sink = new SignalOnWrite(wrotePrefix.Set);
+				Assert.True(await DownloadStream(client, sink, token, unknownSize ? null : progress));
+				Assert.Equal(Payload, sink.ToArray());
+				Assert.Equal("226", client.LastReply.Code);
+			});
+			Assert.True(resumed);
+			Assert.Equal(!unknownSize, queriedSize);
+		}
+
+		[Theory]
+		[InlineData(false)]
+		[InlineData(true)]
+		public async Task CompletedLengthWithFailedReplyDoesNotResumeAtEof(bool asynchronous) {
+			bool resumed = false;
+			using var wroteAll = new ManualResetEventSlim(false);
+			await RunTest(asynchronous, new TestOptions {
+				SizeResponse = Payload.Length,
+				OnRest = (_, w) => {
+					resumed = true;
+					return w.WriteLineAsync("350 Restarting");
+				},
+				OnDownloadData = async (data, socket, _, _, token) => {
+					await data.WriteAsync(Payload, token);
+					wroteAll.Wait(token);
+					socket.LingerState = new LingerOption(true, 0);
+				},
+				Replies = "426 Transfer aborted"
+			}, async (client, progress, token) => {
+				using var sink = new SignalOnWrite(wroteAll.Set, Payload.Length);
+				Assert.False(await DownloadStream(client, sink, token, progress));
+				Assert.Equal(Payload, sink.ToArray());
+			});
+			Assert.False(resumed);
+		}
+
+		[Theory]
+		[InlineData(false, false)]
+		[InlineData(true, false)]
+		[InlineData(false, true)]
+		[InlineData(true, true)]
+		public async Task CompleteBodyWithPositiveReplySurvivesReset(bool asynchronous, bool withProgress) {
+			int transfers = 0;
+			int restarts = 0;
+			using var wroteAll = new ManualResetEventSlim(false);
+			await RunTest(asynchronous, new TestOptions {
+				SizeResponse = Payload.Length,
+				Replies = "226 Complete",
+				OnRest = (_, w) => {
+					restarts++;
+					return w.WriteLineAsync("350 Restarting");
+				},
+				OnDownloadData = async (data, socket, _, _, token) => {
+					transfers++;
+					await data.WriteAsync(Payload, token);
+					wroteAll.Wait(token);
+					socket.LingerState = new LingerOption(true, 0);
+				}
+			}, async (client, progress, token) => {
+				using var sink = new SignalOnWrite(wroteAll.Set, Payload.Length);
+				Assert.True(await DownloadStream(client, sink, token, withProgress ? progress : null));
+				Assert.Equal(Payload, sink.ToArray());
+				});
+			Assert.Equal(1, transfers);
+			Assert.Equal(0, restarts);
+		}
+
+		[Theory]
+		[InlineData(false)]
+		[InlineData(true)]
+		public async Task ResumeUsesFreshRemoteLength(bool asynchronous) {
+			bool resumed = false;
+			int sizes = 0;
+			using var wrotePrefix = new ManualResetEventSlim(false);
+			var options = new TestOptions { SizeResponse = 8 };
+			options.OnSize = () => {
+				if (++sizes == 2) options.SizeResponse = Payload.Length;
+			};
+			options.OnRest = (offset, w) => {
+				Assert.Equal(4, offset);
+				resumed = true;
+				return w.WriteLineAsync("350 Restarting");
+			};
+			options.OnDownloadData = async (data, socket, _, _, token) => {
+				await data.WriteAsync(Payload.AsMemory(resumed ? 4 : 0, 4), token);
+				if (!resumed) {
+					wrotePrefix.Wait(token);
+					socket.LingerState = new LingerOption(true, 0);
+				}
+			};
+			options.OnAfterData = (w, _, _) => w.WriteLineAsync(resumed ? "226 Complete" : "426 Aborted");
+			await RunTest(asynchronous, options, async (client, progress, token) => {
+				using var sink = new SignalOnWrite(wrotePrefix.Set);
+				Assert.False(await DownloadStream(client, sink, token, progress));
+				Assert.Equal(Payload[..8], sink.ToArray());
+			});
+			Assert.True(resumed);
+			Assert.Equal(2, sizes);
+		}
+
+		[Theory]
+		[InlineData(false, false)]
+		[InlineData(true, false)]
+		[InlineData(false, true)]
+		[InlineData(true, true)]
+		public async Task GrowingFileContinuesPastOldSizeAfterReset(bool asynchronous, bool withProgress) {
+			bool resumed = false;
+			int sizes = 0;
+			using var wrotePrefix = new ManualResetEventSlim(false);
+			var options = new TestOptions { SizeResponse = 8 };
+			options.OnSize = () => {
+				if (++sizes == 2) options.SizeResponse = Payload.Length;
+			};
+			options.OnRest = (offset, w) => {
+				Assert.Equal(4, offset);
+				resumed = true;
+				return w.WriteLineAsync("350 Restarting");
+			};
+			options.OnDownloadData = async (data, socket, _, _, token) => {
+				await data.WriteAsync(Payload.AsMemory(resumed ? 4 : 0, resumed ? Payload.Length - 4 : 4), token);
+				if (!resumed) {
+					wrotePrefix.Wait(token);
+					socket.LingerState = new LingerOption(true, 0);
+				}
+			};
+			options.OnAfterData = (w, _, _) => w.WriteLineAsync(resumed ? "226 Complete" : "426 Aborted");
+			await RunTest(asynchronous, options, async (client, progress, token) => {
+				using var sink = new SignalOnWrite(wrotePrefix.Set);
+				Assert.True(await DownloadStream(client, sink, token, withProgress ? progress : null));
+				Assert.Equal(Payload, sink.ToArray());
+				if (withProgress) {
+					Assert.All(progress.Reports, report => Assert.True(report.Progress <= 100));
+					Assert.Equal(100, progress.Reports[^1].Progress);
+				}
+			});
+			Assert.True(resumed);
+			Assert.Equal(2, sizes);
+		}
+
+		[Theory]
+		[InlineData(false, false)]
+		[InlineData(true, false)]
+		[InlineData(false, true)]
+		[InlineData(true, true)]
+		public async Task ResetAfterUnderstatedSizeResumesAtActualOffset(bool asynchronous, bool withProgress) {
+			bool resumed = false;
+			int sizes = 0;
+			using var wrotePrefix = new ManualResetEventSlim(false);
+			var options = new TestOptions { SizeResponse = 8 };
+			options.OnSize = () => {
+				if (++sizes == 2) options.SizeResponse = Payload.Length;
+			};
+			options.OnRest = (offset, writer) => {
+				Assert.Equal(12, offset);
+				resumed = true;
+				return writer.WriteLineAsync("350 Restarting");
+			};
+			options.OnDownloadData = async (data, socket, _, _, token) => {
+				await data.WriteAsync(Payload.AsMemory(resumed ? 12 : 0, resumed ? 4 : 12), token);
+				if (!resumed) {
+					wrotePrefix.Wait(token);
+					socket.LingerState = new LingerOption(true, 0);
+				}
+			};
+			options.OnAfterData = (writer, _, _) => writer.WriteLineAsync("226 Complete");
+			await RunTest(asynchronous, options, async (client, progress, token) => {
+				using var sink = new SignalOnWrite(wrotePrefix.Set, 12);
+				Assert.True(await DownloadStream(client, sink, token, withProgress ? progress : null));
+				Assert.Equal(Payload, sink.ToArray());
+				if (withProgress) {
+					Assert.All(progress.Reports, report => Assert.True(report.Progress <= 100));
+					Assert.Equal(100, progress.Reports[^1].Progress);
+				}
+			});
+			Assert.True(resumed);
+			Assert.Equal(2, sizes);
+		}
+
+		[Theory]
+		[InlineData(false)]
+		[InlineData(true)]
+		public async Task AsciiResumeDoesNotTrustBinaryFallbackSize(bool asynchronous) {
+			bool resumed = false;
+			using var wrotePrefix = new ManualResetEventSlim(false);
+			var options = new TestOptions {
+				SizeResponse = 2,
+				AsciiSizeResponse = "550 ASCII SIZE unsupported",
+				OnRest = (offset, writer) => {
+					Assert.Equal(4, offset);
+					resumed = true;
+					return writer.WriteLineAsync("350 Restarting");
+				}
+			};
+			options.OnDownloadData = async (data, socket, _, _, token) => {
+				await data.WriteAsync(Payload.AsMemory(resumed ? 4 : 0, resumed ? Payload.Length - 4 : 4), token);
+				if (!resumed) {
+					wrotePrefix.Wait(token);
+					socket.LingerState = new LingerOption(true, 0);
+				}
+			};
+			options.OnAfterData = (writer, _, _) => writer.WriteLineAsync(resumed ? "226 Complete" : "426 Aborted");
+			await RunTest(asynchronous, options, async (client, _, token) => {
+				client.Config.DownloadDataType = FtpDataType.ASCII;
+				using var sink = new SignalOnWrite(wrotePrefix.Set);
+				Assert.True(await DownloadStream(client, sink, token));
+				Assert.Equal(Payload, sink.ToArray());
+			});
+			Assert.True(resumed);
+		}
+
+		[Theory]
+		[InlineData(false)]
+		[InlineData(true)]
+		public async Task RecoverySizeUsesBinaryTypeAfterActiveAsciiKeepalive(bool asynchronous) {
+			bool resumed = false;
+			int sizes = 0;
+			string serverType = "TYPE I";
+			using var wrotePrefix = new ManualResetEventSlim(false);
+			var options = new TestOptions {
+				Keepalives = 1,
+				KeepaliveCommand = "TYPE A",
+				SizeResponse = Payload.Length,
+				OnType = (command, _) => {
+					serverType = command;
+					return Task.FromResult("200 OK");
+				},
+				OnRest = (offset, writer) => {
+					Assert.Equal(4, offset);
+					resumed = true;
+					return writer.WriteLineAsync("350 Restarting");
+				}
+			};
+			options.OnSize = () => {
+				sizes++;
+				options.SizeResponse = serverType == "TYPE A" ? Payload.Length + 4 : Payload.Length;
+			};
+			options.OnDownloadData = async (data, socket, reader, writer, token) => {
+				if (!resumed) {
+					await data.WriteAsync(Payload.AsMemory(0, 4), token);
+					wrotePrefix.Wait(token);
+					Assert.Equal("TYPE A", await reader.ReadLineAsync().WaitAsync(token));
+					serverType = "TYPE A";
+					await writer.WriteLineAsync("200 OK");
+					socket.LingerState = new LingerOption(true, 0);
+				}
+				else await data.WriteAsync(Payload.AsMemory(4), token);
+			};
+			options.OnAfterData = (writer, _, _) => writer.WriteLineAsync(resumed ? "226 Complete" : "426 Aborted");
+			await RunTest(asynchronous, options, async (client, progress, token) => {
+				using var sink = new SignalOnWrite(wrotePrefix.Set);
+				Assert.True(await DownloadStream(client, sink, token, progress));
+				Assert.Equal(Payload, sink.ToArray());
+			});
+			Assert.True(resumed);
+			Assert.Equal(2, sizes);
+		}
+
+		[Theory]
+		[InlineData(false)]
+		[InlineData(true)]
+		public async Task RemoteShrinkToZeroCannotConfirmPartialResume(bool asynchronous) {
+			int sizes = 0;
+			bool restarted = false;
+			using var wrotePrefix = new ManualResetEventSlim(false);
+			var options = new TestOptions { SizeResponse = Payload.Length };
+			options.OnSize = () => {
+				if (++sizes == 2) options.SizeResponse = 0;
+			};
+			options.OnRest = (_, w) => {
+				restarted = true;
+				return w.WriteLineAsync("350 Restarting");
+			};
+			options.OnDownloadData = async (data, socket, _, _, token) => {
+				await data.WriteAsync(Payload.AsMemory(0, 4), token);
+				wrotePrefix.Wait(token);
+				socket.LingerState = new LingerOption(true, 0);
+			};
+			options.Replies = "426 Aborted";
+			await RunTest(asynchronous, options, async (client, _, token) => {
+				using var sink = new SignalOnWrite(wrotePrefix.Set);
+				Assert.False(await DownloadStream(client, sink, token));
+				Assert.Equal(Payload[..4], sink.ToArray());
+			});
+			Assert.Equal(2, sizes);
+			Assert.False(restarted);
+		}
+
+		[Theory]
+		[InlineData(false)]
+		[InlineData(true)]
+		public async Task DualChannelDropResumesWithoutNoop(bool asynchronous) {
+			bool resumed = false;
+			using var wrotePrefix = new ManualResetEventSlim(false);
+			await RunTest(asynchronous, new TestOptions {
+				ExpectReconnect = true,
+				OnRest = (offset, w) => {
+					Assert.Equal(4, offset);
+					resumed = true;
+					return w.WriteLineAsync("350 Restarting");
+				},
+				OnDownloadData = async (data, socket, _, _, token) => {
+					if (!resumed) {
+						await data.WriteAsync(Payload.AsMemory(0, 4), token);
+						wrotePrefix.Wait(token);
+						socket.LingerState = new LingerOption(true, 0);
+					}
+					else {
+						await data.WriteAsync(Payload.AsMemory(4), token);
+					}
+				},
+				CloseAfterTransfer = true,
+				OnAfterData = (w, _, _) => w.WriteLineAsync("226 Complete"),
+				CloseOnlyFirstTransfer = true
+			}, async (client, _, token) => {
+				using var sink = new SignalOnWrite(wrotePrefix.Set);
+				Assert.True(await DownloadStream(client, sink, token));
+				Assert.Equal(Payload, sink.ToArray());
+				Assert.Equal("226", client.LastReply.Code);
+			});
+			Assert.True(resumed);
 		}
 
 		[Theory]
@@ -165,6 +542,28 @@ namespace FluentFTP.Tests.Unit {
 			});
 		}
 
+		[Theory]
+		[InlineData(0)]
+		[InlineData(1)]
+		public Task AsyncCancelDuringReadRetiresControlSession(int keepalives) =>
+			RunTest(true, new TestOptions {
+				Keepalives = keepalives,
+				ExpectReconnect = true,
+				OnDownloadData = async (data, _, reader, _, token) => {
+					for (int i = 0; i < keepalives; i++) Assert.Equal("NOOP", await reader.ReadLineAsync().WaitAsync(token));
+					await data.WriteAsync(Payload.AsMemory(0, 4), token);
+					await ExpectDataClose(data, token);
+				},
+				CloseAfterTransfer = true
+			}, async (client, _, token) => {
+				using var cancel = CancellationTokenSource.CreateLinkedTokenSource(token);
+				using var sink = new SignalOnWrite(cancel.Cancel);
+				await Assert.ThrowsAnyAsync<OperationCanceledException>(
+					() => ((AsyncFtpClient)client).DownloadStream(sink, "/file", token: cancel.Token));
+				Assert.Equal(4, sink.Length);
+				Assert.False(client.IsConnected);
+			});
+
 		private static async Task ExpectDataClose(NetworkStream data, CancellationToken token) {
 			try {
 				Assert.Equal(0, await data.ReadAsync(new byte[1], token));
@@ -190,6 +589,23 @@ namespace FluentFTP.Tests.Unit {
 			}
 			public override Task<int> ReadAsync(byte[] buffer, int offset, int count, CancellationToken token) =>
 				Task.FromResult(Read(buffer, offset, count));
+		}
+
+		private sealed class SignalOnWrite : MemoryStream {
+			private readonly Action m_signal;
+			private readonly long m_threshold;
+			public SignalOnWrite(Action signal, long threshold = 4) {
+				m_signal = signal;
+				m_threshold = threshold;
+			}
+			public override void Write(byte[] buffer, int offset, int count) {
+				base.Write(buffer, offset, count);
+				if (Length >= m_threshold) m_signal();
+			}
+			public override Task WriteAsync(byte[] buffer, int offset, int count, CancellationToken token) {
+				Write(buffer, offset, count);
+				return Task.CompletedTask;
+			}
 		}
 
 		private sealed class FailingStream : MemoryStream {

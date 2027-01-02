@@ -24,6 +24,7 @@ namespace FluentFTP.Tests.Unit {
 			var server = new LoopbackDownload { Size = 16 };
 			Assert.Null(await server.Run(asynchronous, restart, stop: 32));
 			Assert.Equal(0, server.SavedBytes);
+			Assert.DoesNotContain("RETR /file", server.Commands);
 			Assert.DoesNotContain(server.Commands, cmd => cmd.StartsWith("REST "));
 		}
 
@@ -35,6 +36,40 @@ namespace FluentFTP.Tests.Unit {
 			await server.Run(asynchronous, restart: 4);
 			Assert.Contains("REST 4", server.Commands);
 			Assert.DoesNotContain("RETR /file", server.Commands);
+		}
+
+		[Theory]
+		[InlineData(false)]
+		[InlineData(true)]
+		public async Task ProxyResetAfterLastByteCannotReplayFile(bool asynchronous) {
+			var server = new LoopbackDownload { Size = 16, ResetAfter = 16 };
+			var result = await server.Run(asynchronous, restart: 0);
+			Assert.Null(result);
+			Assert.DoesNotContain("REST 16", server.Commands);
+			Assert.Single(server.Commands, c => c == "RETR /file");
+		}
+
+		[Theory]
+		[InlineData(false)]
+		[InlineData(true)]
+		public async Task ProxyRecoverySelectsBinaryBeforeSize(bool asynchronous) {
+			var server = new LoopbackDownload { Size = 16, ResetAfter = 4, ChangeTypeDuringTransfer = true };
+			Assert.Equal(server.Payload, await server.Run(asynchronous, restart: 0));
+			Assert.Equal(2, server.Commands.FindAll(c => c == "SIZE /file").Count);
+			Assert.Equal("REST 4", Assert.Single(server.Commands, c => c.StartsWith("REST ")));
+		}
+
+		[Theory]
+		[InlineData(false, 16)]
+		[InlineData(true, 16)]
+		[InlineData(false, null)]
+		[InlineData(true, null)]
+		public async Task ProxyResetMidFileRestartsAtSavedOffset(bool asynchronous, int? size) {
+			var server = new LoopbackDownload { Size = size, ResetAfter = 4 };
+			Assert.Equal(server.Payload, await server.Run(asynchronous, restart: 0));
+			// One initial lookup and one for recovery. A third SIZE could suppress REST.
+			Assert.Equal(2, server.Commands.FindAll(c => c == "SIZE /file").Count);
+			Assert.Equal("REST 4", Assert.Single(server.Commands, c => c.StartsWith("REST ")));
 		}
 
 		[Theory]

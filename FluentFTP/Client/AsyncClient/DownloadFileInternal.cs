@@ -211,6 +211,14 @@ namespace FluentFTP {
 						var resumeResult = await ResumeDownloadAsync(remotePath, downStream, offset, ex, token);
 						if (resumeResult.Item1) {
 							downStream = resumeResult.Item2;
+							// The file may have changed between the original SIZE and the resumed RETR.
+							if (Config.DownloadDataType == FtpDataType.Binary && !alwaysReadToEnd && downStream.Length > 0) {
+								remoteSize = downStream.Length;
+								fileLen = stopPosition > 0 && stopPosition < remoteSize ? stopPosition : remoteSize;
+								if (offset > fileLen || (offset == fileLen && !reply.Success)) throw new EndOfStreamException("Remote file changed while resuming download");
+								readToEnd = false;
+								progressSize = (readLimit > 0 ? readLimit : fileLen) - restartPosition;
+							}
 						}
 						else {
 							sw.Stop();
@@ -358,8 +366,15 @@ namespace FluentFTP {
 					}
 					LogWithPrefix(FtpTraceLevel.Info, "Attempting download resume from offset " + offset);
 
-					// create and return a new stream starting at the current remotePosition
-					return Tuple.Create(true, await OpenDownloadStreamAsync(remotePath, 0, offset, token));
+					if (IsProxy()) {
+						return Tuple.Create(true, await OpenDownloadStreamAsync(remotePath, 0, offset, token));
+					}
+					using var setup = await BeginDataStreamSetupAsync(token);
+					await SetDataTypeAsync(Config.DownloadDataType, token);
+					bool authoritativeSize = Config.DownloadDataType == FtpDataType.Binary && ServerHandler?.AlwaysReadToEnd(remotePath) != true;
+					long currentSize = authoritativeSize ? await GetFileSize(remotePath, -1, token) : -1;
+					if (currentSize >= 0 && offset > 0 && offset >= currentSize) return Tuple.Create(false, (Stream)null);
+					return Tuple.Create(true, await OpenDownloadStreamAsync(remotePath, currentSize > 0 ? currentSize : -1, offset, token));
 				}
 
 				// resume not allowed
