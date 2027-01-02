@@ -138,6 +138,8 @@ namespace FluentFTP {
 			stream.ReadTimeout = Config.DataConnectionReadTimeout;
 			stream.WriteTimeout = Config.DataConnectionWriteTimeout;
 			Connect(stream, host, port, Config.InternetProtocolVersions);
+			// Proxy negotiation uses this stream before any file bytes are transferred.
+			stream.SetPosition(0);
 			stream.SetSocketOption(SocketOptionLevel.Socket, SocketOptionName.KeepAlive, Config.SocketKeepAlive);
 
 			if (restart > 0) {

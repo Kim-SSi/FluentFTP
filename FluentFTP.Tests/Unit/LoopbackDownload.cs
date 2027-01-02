@@ -86,6 +86,38 @@ namespace FluentFTP.Tests.Unit {
 			return ok ? sink.ToArray() : null;
 		}
 
+		public async Task<long> UploadPosition(bool asynchronous, bool append) {
+			using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+			var token = timeout.Token;
+			using var listener = Listen();
+			var server = Task.Run(() => Serve(listener, token), token);
+			using var client = CreateClient(asynchronous, Port(listener));
+			client.Config.DataConnectionType = FtpDataConnectionType.EPSV;
+			client.Config.DisconnectWithQuit = false;
+			long position;
+			if (client is AsyncFtpClient ac) {
+				await ac.Connect(token);
+				await using (var stream = append ? await ac.OpenAppend("/file", FtpDataType.Binary, -1, token)
+					: await ac.OpenWrite("/file", FtpDataType.Binary, -1, token)) {
+					position = stream.Position;
+				}
+				Assert.Equal("226", (await ac.GetReply(token)).Code);
+				await ac.Disconnect(token);
+			}
+			else {
+				var sync = (FtpClient)client;
+				sync.Connect();
+				using (var stream = append ? sync.OpenAppend("/file", FtpDataType.Binary, -1)
+					: sync.OpenWrite("/file", FtpDataType.Binary, -1)) {
+					position = stream.Position;
+				}
+				Assert.Equal("226", sync.GetReply().Code);
+				sync.Disconnect();
+			}
+			await server.WaitAsync(token);
+			return position;
+		}
+
 		private static BaseFtpClient CreateClient(bool asynchronous, int port) {
 			var profile = new FtpProxyProfile {
 				FtpHost = "127.0.0.1", FtpPort = 21, FtpCredentials = new NetworkCredential("user", "pass"),
@@ -136,6 +168,13 @@ namespace FluentFTP.Tests.Unit {
 							}
 							offset = int.Parse(command.Substring(5));
 							await writer.WriteLineAsync("350 Restarting");
+							break;
+						case "STOR":
+						case "APPE":
+							await writer.WriteLineAsync("150 Opening data connection");
+							await data!.CopyToAsync(Stream.Null, token);
+							data.Dispose();
+							await writer.WriteLineAsync("226 Complete");
 							break;
 						case "RETR":
 							await writer.WriteLineAsync("150 Opening data connection");
