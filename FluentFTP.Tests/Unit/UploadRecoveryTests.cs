@@ -49,5 +49,23 @@ namespace FluentFTP.Tests.Unit {
 				Assert.Equal(mode == FtpRemoteExists.Skip ? FtpStatus.Skipped : FtpStatus.Success, status);
 			});
 		}
+
+		[Theory]
+		[InlineData(false)]
+		[InlineData(true)]
+		public Task ResumeProgressExcludesExistingBytesEvenWithoutReset(bool asynchronous) =>
+			RunTest(asynchronous, new TestOptions {
+				SizeResponse = 3,
+				ExpectedUpload = Payload[3..],
+				Replies = "226 Complete"
+			}, async (client, progress, token) => {
+				using var source = new MemoryStream(Payload);
+				var status = client is AsyncFtpClient ac
+					? await ac.UploadStream(source, "/file", FtpRemoteExists.Resume, progress: progress, token: token)
+					: ((FtpClient)client).UploadStream(source, "/file", FtpRemoteExists.Resume, progress: progress.Report);
+				Assert.Equal(FtpStatus.Success, status);
+				Assert.Equal(100, progress.Reports[^1].Progress);
+				Assert.Equal(Payload.Length - 3, progress.Reports[^1].TransferredBytes);
+			});
 	}
 }

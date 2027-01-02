@@ -177,6 +177,10 @@ namespace FluentFTP {
 				}
 
 				bool reached100Percent = false;
+				// Progress counts only bytes belonging to this upload, excluding any
+				// previously uploaded part of a resumed file.
+				long progressSize = localFileLen - localPosition;
+				long bytesProcessed = 0;
 
 				// loop till entire file uploaded
 				while (localFileLen == 0 || localPosition < localFileLen) {
@@ -186,7 +190,6 @@ namespace FluentFTP {
 						// read a chunk of bytes from the file
 						int readBytes;
 						long limitCheckBytes = 0;
-						long bytesProcessed = 0;
 
 						sw.Start();
 						while ((readBytes = fileData.Read(buffer, 0, buffer.Length)) > 0) {
@@ -204,7 +207,7 @@ namespace FluentFTP {
 
 							// send progress reports
 							if (progress != null) {
-								ReportProgress(progress, localFileLen, localPosition, bytesProcessed, DateTime.Now - transferStarted, localPath, remotePath, metaProgress);
+								ReportProgress(progress, progressSize, localPosition, bytesProcessed, DateTime.Now - transferStarted, localPath, remotePath, metaProgress);
 								if (upStream.Position >= upStream.Length) {
 									reached100Percent = true;
 								}
