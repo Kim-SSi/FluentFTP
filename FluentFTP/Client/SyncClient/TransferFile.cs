@@ -1,6 +1,5 @@
 ﻿using System;
 using FluentFTP.Helpers;
-using System.Threading;
 using FluentFTP.Exceptions;
 
 namespace FluentFTP {
@@ -82,9 +81,8 @@ namespace FluentFTP {
 			FtpReply reply;
 			long offset = 0;
 			bool fileExists = false;
-			long fileSize = 0;
 
-			var ftpFxpSession = OpenPassiveFXPConnection(remoteClient, progress != null);
+			var ftpFxpSession = OpenPassiveFXPConnection(remoteClient, false);
 
 			if (ftpFxpSession != null) {
 				try {
@@ -142,8 +140,6 @@ namespace FluentFTP {
 
 					}
 
-					fileSize = GetFileSize(sourcePath);
-
 					// ensure the remote dir exists .. only if the file does not already exist!
 					if (createRemoteDir && !fileExists) {
 						var dirname = remotePath.GetFtpDirectoryName();
@@ -180,47 +176,23 @@ namespace FluentFTP {
 						}
 					}
 
-					var transferStarted = DateTime.Now;
-					long lastSize = 0;
-
-					var sourceFXPTransferReply = ftpFxpSession.SourceServer.GetReply();
-					var destinationFXPTransferReply = ftpFxpSession.TargetServer.GetReply();
-
-					// while the transfer is not complete
-					while (!sourceFXPTransferReply.Success || !destinationFXPTransferReply.Success) {
-
-						// send progress reports every 1 second
-						if (ftpFxpSession.ProgressServer != null) {
-
-							// send progress reports
-							if (progress != null && fileSize != -1) {
-								offset = ftpFxpSession.ProgressServer.GetFileSize(remotePath);
-
-								if (offset != -1 && lastSize <= offset) {
-									long bytesProcessed = offset - lastSize;
-									lastSize = offset;
-									ReportProgress(progress, fileSize, offset, bytesProcessed, DateTime.Now - transferStarted, sourcePath, remotePath, metaProgress);
-								}
-							}
-						}
-						Thread.Sleep(Config.FXPProgressInterval);
+					// Both servers must complete. While we wait for the source, the
+					// destination can accumulate keepalive replies of its own.
+					var sourceReply = ftpFxpSession.SourceServer.GetTransferReply(null);
+					var destinationReply = ftpFxpSession.TargetServer.GetTransferReply(null);
+					if (!sourceReply.Success || !destinationReply.Success) {
+						return false;
 					}
-
 					LogWithPrefix(FtpTraceLevel.Info, $"FXP transfer of file {sourcePath} has completed");
-
-					Noop(true);
-					remoteClient.Noop(true);
-
-					ftpFxpSession.Dispose();
-
 					return true;
-
 				}
-
-				// Fix: catch all exceptions and dispose off the FTP clients if one occurs
 				catch {
-					ftpFxpSession.Dispose();
+					ftpFxpSession.SourceServer.AbandonTransfer(null);
+					ftpFxpSession.TargetServer.AbandonTransfer(null);
 					throw;
+				}
+				finally {
+					ftpFxpSession.Dispose();
 				}
 			}
 			else {
