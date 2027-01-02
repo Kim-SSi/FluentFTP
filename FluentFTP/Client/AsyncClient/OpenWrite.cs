@@ -68,6 +68,7 @@ namespace FluentFTP {
 
 			length = fileLen == 0 ? await client.GetFileSize(path, -1, token) : fileLen;
 
+			using var setup = await BeginDataStreamSetupAsync(token);
 			await client.SetDataTypeAsync(type, token);
 			stream = await client.OpenDataStreamAsync("STOR " + path, 0, token);
 

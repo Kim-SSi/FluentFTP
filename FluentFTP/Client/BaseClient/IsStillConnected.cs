@@ -17,6 +17,10 @@ namespace FluentFTP.Client.BaseClient {
 
 			bool connected = false;
 			if (IsConnected && IsAuthenticated) {
+				// During a transfer a probe could consume the data command's reply.
+				if (!Status.NoopDaemonCmdMode) {
+					return true;
+				}
 				try {
 					if (((IInternalFtpClient)this).NoopInternal(true)) {
 						var rep = ((IInternalFtpClient)this).GetReplyInternal("NOOP (<-IsStillConnected/Noop)", false, timeout);

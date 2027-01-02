@@ -20,7 +20,7 @@ namespace FluentFTP.Client.BaseClient {
 		/// </summary>
 		/// <returns>true if NOOP command was sent</returns>
 		bool IInternalFtpClient.NoopInternal(bool ignoreNoopInterval) {
-			if (ignoreNoopInterval || (Config.NoopInterval > 0 && DateTime.UtcNow.Subtract(LastCommandTimestamp).TotalMilliseconds > Config.NoopInterval)) {
+			if (ignoreNoopInterval || NoopIntervalElapsed) {
 
 				m_daemonSemaphore.Wait();
 				try {
@@ -29,6 +29,9 @@ namespace FluentFTP.Client.BaseClient {
 
 						m_stream.WriteLine(m_textEncoding, "NOOP");
 						LastCommandTimestamp = DateTime.UtcNow;
+						if (!Status.NoopDaemonCmdMode) {
+							Status.NoopDaemonAnyNoops++;
+						}
 
 						return true;
 					}

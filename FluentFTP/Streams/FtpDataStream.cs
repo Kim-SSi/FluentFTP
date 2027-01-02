@@ -174,11 +174,12 @@ namespace FluentFTP {
 		/// Closes the connection and reads (and discards) the server's reply
 		/// </summary>
 		public new void Close() {
-			base.Close();
-
 			try {
 				if (ControlConnection != null) {
 					((IInternalFtpClient)ControlConnection).CloseDataStreamInternal(this);
+				}
+				else {
+					base.Close();
 				}
 			}
 			finally {
@@ -209,8 +210,6 @@ namespace FluentFTP {
 #else
 		public override async Task CloseAsync(CancellationToken token = default(CancellationToken)) {
 #endif
-			await base.CloseAsync(token);
-
 			if (m_certificateValidationHandler != null) {
 				ValidateCertificate -= m_certificateValidationHandler;
 				m_certificateValidationHandler = null;
@@ -219,6 +218,9 @@ namespace FluentFTP {
 			try {
 				if (ControlConnection != null) {
 					await ((IInternalFtpClient)ControlConnection).CloseDataStreamInternal(this, token);
+				}
+				else {
+					await base.CloseAsync(token);
 				}
 			}
 			finally {

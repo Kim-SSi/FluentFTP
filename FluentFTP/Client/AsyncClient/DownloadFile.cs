@@ -70,16 +70,19 @@ namespace FluentFTP {
 			long restartPos = 0;
 #if NETSTANDARD || NET5_0_OR_GREATER
 			if (existsMode == FtpLocalExists.Resume && await Task.Run(() => File.Exists(localPath), token)) {
-				knownFileSize = (await GetFileSize(remotePath, -1, token));
-				restartPos = await FtpFileStream.GetFileSizeAsync(localPath, false, token);
-				if (knownFileSize.Equals(restartPos)) {
 #else
 			if (existsMode == FtpLocalExists.Resume && File.Exists(localPath)) {
-				knownFileSize = (await GetFileSize(remotePath, -1, token));
-				restartPos = FtpFileStream.GetFileSize(localPath, false);
-				if (knownFileSize.Equals(restartPos)) {
 #endif
-
+				using (await BeginDataStreamSetupAsync(token)) {
+					await SetDataTypeAsync(Config.DownloadDataType, token);
+					knownFileSize = await GetFileSize(remotePath, -1, token);
+				}
+#if NETSTANDARD || NET5_0_OR_GREATER
+				restartPos = await FtpFileStream.GetFileSizeAsync(localPath, false, token);
+#else
+				restartPos = FtpFileStream.GetFileSize(localPath, false);
+#endif
+				if (knownFileSize.Equals(restartPos)) {
 					LogWithPrefix(FtpTraceLevel.Info, "Skipping file because Resume is enabled and file is fully downloaded (Remote: " + remotePath + ", Local: " + localPath + ")");
 					if (progress != null) {
 						ReportProgress(progress, 0, 0, 0, TimeSpan.Zero, localPath, remotePath, metaProgress);
