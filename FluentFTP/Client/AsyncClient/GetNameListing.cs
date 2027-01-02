@@ -32,7 +32,7 @@ namespace FluentFTP {
 
 			path = await GetAbsolutePathAsync(path, token);
 
-			// always get the file listing in binary to avoid character translation issues with ASCII.
+			using var setup = await BeginDataStreamSetupAsync(token);
 			await SetDataTypeNoLockAsync(Config.ListingDataType, token);
 
 			// read in raw listing
@@ -53,7 +53,7 @@ namespace FluentFTP {
 					Log(FtpTraceLevel.Verbose, "-----------------------------------------");
 				}
 			}
-			catch (AuthenticationException) {
+			catch (AuthenticationException) when (IsConnected && !Status.NoopDaemonCmdMode) {
 				FtpReply reply = await ((IInternalFtpClient)this).GetReplyInternal(token, "NLST " + path, false, -1); // no exhaustNoop, but non-blocking
 				if (!reply.Success) {
 					throw new FtpCommandException(reply);

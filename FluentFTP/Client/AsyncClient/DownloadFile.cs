@@ -70,16 +70,19 @@ namespace FluentFTP {
 			long restartPos = 0;
 #if NETSTANDARD || NET5_0_OR_GREATER
 			if (existsMode == FtpLocalExists.Resume && await Task.Run(() => File.Exists(localPath), token)) {
-				knownFileSize = (await GetFileSize(remotePath, -1, token));
-				restartPos = await FtpFileStream.GetFileSizeAsync(localPath, false, token);
-				if (knownFileSize.Equals(restartPos)) {
 #else
 			if (existsMode == FtpLocalExists.Resume && File.Exists(localPath)) {
-				knownFileSize = (await GetFileSize(remotePath, -1, token));
-				restartPos = FtpFileStream.GetFileSize(localPath, false);
-				if (knownFileSize.Equals(restartPos)) {
 #endif
-
+				using (await BeginDataStreamSetupAsync(token)) {
+					await SetDataTypeAsync(Config.DownloadDataType, token);
+					knownFileSize = await GetFileSize(remotePath, -1, token);
+				}
+#if NETSTANDARD || NET5_0_OR_GREATER
+				restartPos = await FtpFileStream.GetFileSizeAsync(localPath, false, token);
+#else
+				restartPos = FtpFileStream.GetFileSize(localPath, false);
+#endif
+				if (knownFileSize.Equals(restartPos)) {
 					LogWithPrefix(FtpTraceLevel.Info, "Skipping file because Resume is enabled and file is fully downloaded (Remote: " + remotePath + ", Local: " + localPath + ")");
 					if (progress != null) {
 						ReportProgress(progress, 0, 0, 0, TimeSpan.Zero, localPath, remotePath, metaProgress);
@@ -137,8 +140,36 @@ namespace FluentFTP {
 				if (!downloadSuccess) {
 					LogWithPrefix(FtpTraceLevel.Info, "Failed to download file.");
 
-					if (attemptsLeft > 0)
+					if (attemptsLeft > 0) {
 						LogWithPrefix(FtpTraceLevel.Info, "Retrying to download file.");
+						// Keep fresh downloads independent of REST, even in Resume mode.
+						restartPos = restartPos > 0
+							? await FtpFileStream.GetFileSizeAsync(localPath, true, token) : 0;
+						knownFileSize = 0;
+						if (restartPos > 0 && Config.DownloadDataType == FtpDataType.Binary) {
+							long currentSize;
+							try {
+								using (await BeginDataStreamSetupAsync(token)) {
+									await SetDataTypeAsync(FtpDataType.Binary, token);
+									currentSize = await GetFileSize(remotePath, -1, token);
+								}
+							}
+							catch (Exception ex) when (ex is IOException or TimeoutException) {
+								// The control connection was lost. Retry without trusting a prefix at EOF.
+								LogWithPrefix(FtpTraceLevel.Verbose, "Could not refresh SIZE before retry.", ex);
+								currentSize = 0;
+							}
+							// A failed final reply can leave a complete local file. Restarting
+							// at EOF would skip validation or fail in a proxy's REST helper.
+							if (currentSize >= 0 && restartPos >= currentSize) {
+								restartPos = 0;
+							}
+							else if (currentSize > 0 && !IsProxy()) {
+								knownFileSize = currentSize;
+							}
+						}
+						isAppend = restartPos > 0;
+					}
 				}
 
 				// if verification is needed
@@ -149,6 +180,9 @@ namespace FluentFTP {
 						LogWithPrefix(FtpTraceLevel.Verbose, "Retrying due to failed verification." + (existsMode == FtpLocalExists.Resume ? "  Overwrite will occur." : "") + "  " + attemptsLeft + " attempts remaining");
 						// Force overwrite if a retry is required
 						existsMode = FtpLocalExists.Overwrite;
+						restartPos = 0;
+						isAppend = false;
+						knownFileSize = 0;
 					}
 				}
 			} while ((!downloadSuccess || !verified) && attemptsLeft > 0);

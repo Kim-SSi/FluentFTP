@@ -20,6 +20,7 @@ namespace FluentFTP {
 			FtpRemoteExists existsMode, bool fileExists, bool fileExistsKnown, IProgress<FtpProgress> progress, CancellationToken token, FtpProgress metaProgress) {
 
 			Stream upStream = null;
+			bool uploadCompleted = false;
 
 			// throw an error if need to resume uploading and cannot seek the local file stream
 			if (!fileData.CanSeek && existsMode == FtpRemoteExists.Resume) {
@@ -51,25 +52,31 @@ namespace FluentFTP {
 				}
 			}
 
+			var wasOpeningDataStream = OpeningDataStream;
 			try {
+				// Keep idle TYPE commands out of both SIZE checks and the subsequent APPE.
+				// Active keepalives can still run during the transfer.
+				if (Config.Noop && Config.UploadDataType == FtpDataType.Binary) {
+					await m_daemonSemaphore.WaitAsync(token);
+					OpeningDataStream = true;
+					m_daemonSemaphore.Release();
+				}
+
 				long localPosition = 0, remotePosition = 0, remoteFileLen = -1;
+				// STOR can leave an old file intact after a reset. NoCheck cannot
+				// establish whether the reported SIZE belongs to this upload.
+				bool canResume = existsMode is not (FtpRemoteExists.NoCheck or FtpRemoteExists.OverwriteInPlace) &&
+					!(fileExistsKnown && !fileExists);
 
-				// check if the file exists, and skip, overwrite or append
-				if (existsMode == FtpRemoteExists.NoCheck || existsMode == FtpRemoteExists.OverwriteInPlace) {
-				}
-				else if (existsMode is FtpRemoteExists.ResumeNoCheck or FtpRemoteExists.AddToEndNoCheck) {
-
-					// start from the end of the remote file, or if failed to read the length then start from the beginning
-					remoteFileLen = remotePosition = await GetFileSize(remotePath, 0, token);
-
-					// calculate the local position for appending / resuming
-					localPosition = FileTransferModule.CalculateAppendLocalPosition(remotePath, existsMode, remotePosition);
-
-				}
-				else {
-
+				bool appendIfExists = existsMode is FtpRemoteExists.Resume or FtpRemoteExists.AddToEnd;
+				bool appendWithoutCheck = existsMode is FtpRemoteExists.ResumeNoCheck or FtpRemoteExists.AddToEndNoCheck;
+				if (!appendWithoutCheck && existsMode is not (FtpRemoteExists.NoCheck or FtpRemoteExists.OverwriteInPlace)) {
 					// check if the remote file exists
 					if (!fileExistsKnown) {
+						// A SIZE rejected in ASCII mode can look like a missing file.
+						if (Config.UploadDataType == FtpDataType.Binary) {
+							await SetDataTypeAsync(FtpDataType.Binary, token);
+						}
 						fileExists = await FileExists(remotePath, token);
 					}
 
@@ -94,18 +101,18 @@ namespace FluentFTP {
 						}
 
 					}
-					else if (existsMode is FtpRemoteExists.Resume or FtpRemoteExists.AddToEnd) {
-						if (fileExists) {
+				}
 
-							// start from the end of the remote file, or if failed to read the length then start from the beginning
-							remoteFileLen = remotePosition = await GetFileSize(remotePath, 0, token);
-
-							// calculate the local position for appending / resuming
-							localPosition = FileTransferModule.CalculateAppendLocalPosition(remotePath, existsMode, remotePosition);
-						}
-
+				if (appendWithoutCheck || (fileExists && appendIfExists)) {
+					// FileExists can issue an ASCII listing. Measure the prefix in the
+					// same binary mode as the recovery SIZE, even after that listing.
+					if (Config.UploadDataType == FtpDataType.Binary) {
+						await SetDataTypeAsync(FtpDataType.Binary, token);
 					}
-
+					remoteFileLen = await GetFileSize(remotePath, -1, token);
+					canResume = remoteFileLen >= 0;
+					remoteFileLen = remotePosition = Math.Max(0, remoteFileLen);
+					localPosition = FileTransferModule.CalculateAppendLocalPosition(remotePath, existsMode, remotePosition);
 				}
 
 				// ensure the remote dir exists .. only if the file does not already exist!
@@ -147,7 +154,7 @@ namespace FluentFTP {
 				}
 
 				// open a file connection
-				if (remotePosition == 0 && existsMode is not (FtpRemoteExists.ResumeNoCheck or FtpRemoteExists.AddToEndNoCheck)) {
+				if (remotePosition == 0 && !appendWithoutCheck) {
 					upStream = await OpenWriteInternal(remotePath, Config.UploadDataType, remoteFileLen, false, token);
 				}
 				else {
@@ -177,21 +184,30 @@ namespace FluentFTP {
 				catch {
 				}
 
-				Status.NoopDaemonAnyNoops = 0;
 				bool reached100Percent = false;
+				// Progress counts only bytes belonging to this upload, excluding any
+				// previously uploaded part of a resumed file.
+				long progressSize = localFileLen - localPosition;
+				long bytesProcessed = 0;
+				long initialSize = remotePosition;
+				long prefix = remotePosition - localPosition;
+				canResume &= upStream.Position == initialSize;
 
 				// loop till entire file uploaded
 				while (localFileLen == 0 || localPosition < localFileLen) {
+					int readBytes = 0;
+					bool writing = false;
+					((FtpDataStream)upStream).DisposeOnError = false;
 					try {
 						// read a chunk of bytes from the file
-						int readBytes;
 						long limitCheckBytes = 0;
-						long bytesProcessed = 0;
 
 						sw.Start();
 						while ((readBytes = await fileData.ReadAsync(buffer, 0, buffer.Length, token)) > 0) {
 							// write chunk to the FTP stream
+							writing = true;
 							await upStream.WriteAsync(buffer, 0, readBytes, token);
+							writing = false;
 
 							// move file pointers ahead
 							localPosition += readBytes;
@@ -201,7 +217,7 @@ namespace FluentFTP {
 
 							// send progress reports
 							if (progress != null) {
-								ReportProgress(progress, localFileLen, localPosition, bytesProcessed, DateTime.Now - transferStarted, localPath, remotePath, metaProgress);
+								ReportProgress(progress, progressSize, localPosition, bytesProcessed, DateTime.Now - transferStarted, localPath, remotePath, metaProgress);
 								if (upStream.Position >= upStream.Length) {
 									reached100Percent = true;
 								}
@@ -225,41 +241,27 @@ namespace FluentFTP {
 						// zero return value (with no Exception) indicates EOS; so we should terminate the outer loop here
 						break;
 					}
-					catch (IOException ex) {
-
-						// resume if server disconnected midway, or throw if there is an exception doing that as well
-						var resumeResult = await ResumeUploadAsync(remotePath, upStream, remotePosition, ex, token);
-						if (resumeResult.Item1) {
-							upStream = resumeResult.Item2;
-
-							// since the remote stream has been seeked, we need to reposition the local stream too
-							if (fileData.CanSeek) {
-								fileData.Seek(localPosition, SeekOrigin.Begin);
-							}
-							else {
-								sw.Stop();
-								throw;
-							}
-
-						}
-						else {
-							sw.Stop();
+					catch (IOException ex) when (writing) {
+						// Retry at most once, and only when we can reproduce the missing bytes.
+						if (!canResume || !fileData.CanSeek || fileData.Position != localPosition + readBytes) {
 							throw;
 						}
-					}
-					catch (TimeoutException) {
-						// fix: attempting to upload data after we reached the end of the stream
-						// often throws a timeout exception, so we silently absorb that here
-						if (localFileLen > 0 && localPosition >= localFileLen) {
-							break;
-						}
-						else {
-							sw.Stop();
+						canResume = false;
+
+						var resumeResult = await ResumeUploadAsync(remotePath, upStream, remotePosition, ex,
+							size => FileTransferModule.TrySeekUploadSource(fileData, size, initialSize, prefix, localFileLen), token);
+						if (!resumeResult.Item1) {
 							throw;
 						}
+						upStream = resumeResult.Item2;
+						remotePosition = upStream.Position;
+						localPosition = remotePosition - prefix;
+						bytesProcessed = remotePosition - initialSize;
+						upStream.SetLength(remoteFileDesiredLen);
 					}
 				}
 
+				uploadCompleted = true;
 				try {
 					// flush any buffered data first
 					await upStream.FlushAsync(token);
@@ -298,16 +300,11 @@ namespace FluentFTP {
 				}
 				LogWithPrefix(FtpTraceLevel.Verbose, successText);
 
-				// disconnect FTP stream before exiting
-				await ((FtpDataStream)upStream).DisposeAsync(token);
-
-				// listen for a success/failure reply or out of band data (like NOOP responses)
-				// GetReply(true) means: Exhaust any NOOP responses
-				FtpReply status = await ((IInternalFtpClient)this).GetReplyInternal(token, LastCommandExecuted, Status.NoopDaemonAnyNoops > 0);
+				FtpReply status = await GetTransferReplyAsync((FtpDataStream)upStream, token);
 
 				// Fix #353: if server sends 550 or 5xx the transfer was received but could not be confirmed by the server
 				// Fix #509: if server sends 450 or 4xx the transfer was aborted or failed midway
-				if (status.Code != null && !status.Success) {
+				if (!status.Success) {
 					return FtpStatus.Failed;
 				}
 
@@ -320,24 +317,13 @@ namespace FluentFTP {
 
 				return FtpStatus.Success;
 			}
-			catch (AuthenticationException) {
-				LogWithPrefix(FtpTraceLevel.Verbose, "Authentication error encountered uploading file");
-
-				FtpReply reply = await ((IInternalFtpClient)this).GetReplyInternal(token, LastCommandExecuted, false, -1); // no exhaustNoop, but non-blocking
-				if (!reply.Success) {
-					throw new FtpCommandException(reply);
-				}
-				throw;
-			}
 			catch (Exception ex1) {
-				// close stream before throwing error
-				try {
-					if (upStream != null) {
-						((FtpDataStream)upStream).ConnectionState = FtpConnectionState.PendingDisconnect;
-						await ((FtpDataStream)upStream).DisposeAsync(token);
-					}
+				if (!uploadCompleted && upStream is FtpDataStream incomplete && !incomplete.IsDisposed) {
+					incomplete.ConnectionState = FtpConnectionState.PendingDisconnect;
 				}
-				catch (Exception) {
+				await CloseFailedTransferAsync(upStream as FtpDataStream, token, throwOnFailure: ex1 is AuthenticationException);
+				if (ex1 is AuthenticationException) {
+					throw;
 				}
 
 				LogWithPrefix(FtpTraceLevel.Verbose, "Error encountered uploading file");
@@ -355,32 +341,45 @@ namespace FluentFTP {
 				// catch errors during upload
 				throw new FtpException("Error while uploading the file to the server. See InnerException for more info.", ex1);
 			}
+			finally {
+				OpeningDataStream = wasOpeningDataStream;
+			}
 		}
 
 		/// <summary>
 		/// Setup a resume on failure of upload
 		/// </summary>
-		protected async Task<Tuple<bool, Stream>> ResumeUploadAsync(string remotePath, Stream upStream, long remotePosition, IOException ex, CancellationToken token = default) {
-			try {
-				// if resume possible
-				if (ex.IsResumeAllowed()) {
-					// dispose the old bugged out stream
-					((FtpDataStream)upStream).ConnectionState = FtpConnectionState.PendingDisconnect;
-#if NET5_0_OR_GREATER || NETSTANDARD2_1_OR_GREATER
-					await ((FtpDataStream)upStream).DisposeAsync(token);
-#else
-					upStream.Dispose();
-#endif
-					LogWithPrefix(FtpTraceLevel.Info, "Attempting upload resume at position " + remotePosition);
+		protected Task<Tuple<bool, Stream>> ResumeUploadAsync(string remotePath, Stream upStream, long remotePosition, IOException ex, CancellationToken token = default) {
+			return ResumeUploadAsync(remotePath, upStream, remotePosition, ex, size => size == remotePosition, token);
+		}
 
-					// create and return a new stream starting at the current remotePosition
-					var returnStream = await OpenWriteInternal(remotePath, Config.UploadDataType, 0, false, token);
-					returnStream.Position = remotePosition;
-					return Tuple.Create(true, returnStream);
+		private async Task<Tuple<bool, Stream>> ResumeUploadAsync(string remotePath, Stream upStream, long remotePosition, IOException ex,
+			Func<long, bool> prepareSource, CancellationToken token) {
+			try {
+				if (!ex.IsResumeAllowed() || Config.UploadDataType != FtpDataType.Binary || ServerHandler?.AlwaysReadToEnd(remotePath) == true) {
+					return Tuple.Create(false, (Stream)null);
 				}
 
-				// resume not allowed
-				return Tuple.Create(false, (Stream)null);
+				// Collect the previous transfer reply before issuing SIZE.
+				if (upStream is FtpDataStream data && !data.IsDisposed) {
+					data.ConnectionState = FtpConnectionState.PendingDisconnect;
+					await GetTransferReplyAsync(data, token, allowMissing: true);
+				}
+
+				await SetDataTypeAsync(FtpDataType.Binary, token);
+				long size = await GetFileSize(remotePath, -1, token);
+				if (size < 0 || !prepareSource(size)) {
+					return Tuple.Create(false, (Stream)null);
+				}
+
+				LogWithPrefix(FtpTraceLevel.Info, "Attempting upload resume at position " + size);
+				// OpenAppend initializes the stream position. Pass -1 for a known empty
+				// file because 0 would request a second SIZE.
+				var stream = await OpenAppendInternal(remotePath, Config.UploadDataType, size == 0 ? -1 : size, false, token);
+				return Tuple.Create(true, stream);
+			}
+			catch (OperationCanceledException) {
+				throw;
 			}
 			catch (Exception resumeEx) {
 				throw new AggregateException("Additional error occured while trying to resume uploading the file '" + remotePath + "' at position " + remotePosition, new Exception[] { ex, resumeEx });

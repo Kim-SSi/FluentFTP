@@ -9,6 +9,8 @@ using System.Net;
 using System.Runtime.CompilerServices;
 using System.Security.Authentication;
 using System.Security.Cryptography.X509Certificates;
+using System.Threading;
+using System.Threading.Tasks;
 
 using FluentFTP.Client.BaseClient;
 using FluentFTP.Streams;
@@ -290,6 +292,27 @@ namespace FluentFTP {
 		/// Set to zero to disable automatic reconnects.
 		/// </summary>
 		public int SslSessionLength { get; set; } = 750;
+
+		/// <summary>
+		/// Optional callback for synchronous close of an authenticated .NET SslStream upload data connection.
+		/// Runs after the TLS shutdown attempt and before FluentFTP closes the socket.
+		/// Control connections, downloads, listings, plain or custom TLS streams, failed handshakes,
+		/// and already-disposed sockets do not invoke this callback.
+		/// Handlers run in registration order. Exceptions are logged and ignored.
+		/// Bound any waits and do not call back into the client during shutdown.
+		/// The close method selects the callback. Register both callbacks if streams can be closed either way.
+		/// </summary>
+		[field: NonSerialized]
+		public Action<FtpTlsShutdownContext> OnTlsUploadShutdown { get; set; }
+
+		/// <summary>
+		/// Asynchronous counterpart of <see cref="OnTlsUploadShutdown"/>. Asynchronous close awaits each handler
+		/// in order with the close operation's cancellation token. Exceptions, including cancellation, are
+		/// logged and ignored so the remaining handlers and cleanup can run. A synchronous close, even on
+		/// an AsyncFtpClient stream, uses only <see cref="OnTlsUploadShutdown"/>.
+		/// </summary>
+		[field: NonSerialized]
+		public Func<FtpTlsShutdownContext, CancellationToken, Task> OnTlsUploadShutdownAsync { get; set; }
 
 		/// <summary>
 		/// Accept any SSL certificate received from the server and skip performing
@@ -693,6 +716,8 @@ namespace FluentFTP {
 			write.DataConnectionEncryption = read.DataConnectionEncryption;
 			write.SslProtocols = read.SslProtocols;
 			write.SslSessionLength = read.SslSessionLength;
+			write.OnTlsUploadShutdown = read.OnTlsUploadShutdown;
+			write.OnTlsUploadShutdownAsync = read.OnTlsUploadShutdownAsync;
 			write.ValidateAnyCertificate = read.ValidateAnyCertificate;
 			write.ValidateCertificateRevocation = read.ValidateCertificateRevocation;
 			write.Navigate = read.Navigate;
