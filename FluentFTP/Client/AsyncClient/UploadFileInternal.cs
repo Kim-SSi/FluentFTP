@@ -51,25 +51,27 @@ namespace FluentFTP {
 				}
 			}
 
+			var wasOpeningDataStream = OpeningDataStream;
 			try {
+				// Keep idle TYPE commands out of both SIZE checks and the subsequent APPE.
+				// Active keepalives can still run during the transfer.
+				if (Config.Noop && Config.UploadDataType == FtpDataType.Binary) {
+					await m_daemonSemaphore.WaitAsync(token);
+					OpeningDataStream = true;
+					m_daemonSemaphore.Release();
+				}
+
 				long localPosition = 0, remotePosition = 0, remoteFileLen = -1;
 
-				// check if the file exists, and skip, overwrite or append
-				if (existsMode == FtpRemoteExists.NoCheck || existsMode == FtpRemoteExists.OverwriteInPlace) {
-				}
-				else if (existsMode is FtpRemoteExists.ResumeNoCheck or FtpRemoteExists.AddToEndNoCheck) {
-
-					// start from the end of the remote file, or if failed to read the length then start from the beginning
-					remoteFileLen = remotePosition = await GetFileSize(remotePath, 0, token);
-
-					// calculate the local position for appending / resuming
-					localPosition = FileTransferModule.CalculateAppendLocalPosition(remotePath, existsMode, remotePosition);
-
-				}
-				else {
-
+				bool appendIfExists = existsMode is FtpRemoteExists.Resume or FtpRemoteExists.AddToEnd;
+				bool appendWithoutCheck = existsMode is FtpRemoteExists.ResumeNoCheck or FtpRemoteExists.AddToEndNoCheck;
+				if (!appendWithoutCheck && existsMode is not (FtpRemoteExists.NoCheck or FtpRemoteExists.OverwriteInPlace)) {
 					// check if the remote file exists
 					if (!fileExistsKnown) {
+						// A SIZE rejected in ASCII mode can look like a missing file.
+						if (Config.UploadDataType == FtpDataType.Binary) {
+							await SetDataTypeAsync(FtpDataType.Binary, token);
+						}
 						fileExists = await FileExists(remotePath, token);
 					}
 
@@ -94,18 +96,17 @@ namespace FluentFTP {
 						}
 
 					}
-					else if (existsMode is FtpRemoteExists.Resume or FtpRemoteExists.AddToEnd) {
-						if (fileExists) {
+				}
 
-							// start from the end of the remote file, or if failed to read the length then start from the beginning
-							remoteFileLen = remotePosition = await GetFileSize(remotePath, 0, token);
-
-							// calculate the local position for appending / resuming
-							localPosition = FileTransferModule.CalculateAppendLocalPosition(remotePath, existsMode, remotePosition);
-						}
-
+				if (appendWithoutCheck || (fileExists && appendIfExists)) {
+					// FileExists can issue an ASCII listing. Measure the prefix in the
+					// same binary mode as the recovery SIZE, even after that listing.
+					if (Config.UploadDataType == FtpDataType.Binary) {
+						await SetDataTypeAsync(FtpDataType.Binary, token);
 					}
-
+					remoteFileLen = await GetFileSize(remotePath, -1, token);
+					remoteFileLen = remotePosition = Math.Max(0, remoteFileLen);
+					localPosition = FileTransferModule.CalculateAppendLocalPosition(remotePath, existsMode, remotePosition);
 				}
 
 				// ensure the remote dir exists .. only if the file does not already exist!
@@ -147,7 +148,7 @@ namespace FluentFTP {
 				}
 
 				// open a file connection
-				if (remotePosition == 0 && existsMode is not (FtpRemoteExists.ResumeNoCheck or FtpRemoteExists.AddToEndNoCheck)) {
+				if (remotePosition == 0 && !appendWithoutCheck) {
 					upStream = await OpenWriteInternal(remotePath, Config.UploadDataType, remoteFileLen, false, token);
 				}
 				else {
@@ -327,6 +328,9 @@ namespace FluentFTP {
 
 				// catch errors during upload
 				throw new FtpException("Error while uploading the file to the server. See InnerException for more info.", ex1);
+			}
+			finally {
+				OpeningDataStream = wasOpeningDataStream;
 			}
 		}
 
