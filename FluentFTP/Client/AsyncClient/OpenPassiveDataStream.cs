@@ -159,7 +159,7 @@ namespace FluentFTP {
 					}
 				}
 				catch {
-					await AbandonTransferAsync(stream);
+					await AbandonTransferAsync(stream, token);
 					throw;
 				}
 			}

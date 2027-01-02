@@ -149,6 +149,10 @@ namespace FluentFTP {
 
 		private Socket m_socket = null;
 
+		// Older targets interrupt pending reads by disposing the socket before TLS shutdown.
+		// Track the instance so a later connection on this stream still gets its callback.
+		private volatile Socket m_disposedSocket;
+
 		/// <summary>
 		/// The socket used for talking on this connection
 		/// </summary>
@@ -1812,6 +1816,39 @@ namespace FluentFTP {
 		// DisposeAsync(CancellationToken)
 		//
 
+		private FtpTlsShutdownContext PrepareForClose(bool hasTlsCallback) {
+			// Both the negotiated protocol and the original connection state are lost during disposal.
+			var socket = m_socket;
+			var command = (this as FtpDataStream)?.CommandStatus.Command;
+			bool upload = command != null && (command.StartsWith("STOR ", StringComparison.OrdinalIgnoreCase) ||
+				command.StartsWith("APPE ", StringComparison.OrdinalIgnoreCase));
+			var context = hasTlsCallback && upload && socket != null && socket != m_disposedSocket && m_sslStream?.IsAuthenticated == true
+				? new FtpTlsShutdownContext(this, socket, m_sslStream.SslProtocol)
+				: null;
+
+			if (IsControlConnection) {
+				if (Client.Status.NoopDaemonEnable) {
+					Client.Status.NoopDaemonEnable = false;
+					((IInternalFtpClient)Client).LogStatus(FtpTraceLevel.Verbose, "NoopDaemon disabled");
+				}
+			}
+			else if (!IsDisposed && !Client.Status.NoopDaemonCmdMode) {
+				Client.PendingDataReply = true;
+			}
+
+			ConnectionState = FtpConnectionState.Disconnected;
+			return context;
+		}
+
+		private void LogTlsShutdownError(Exception error) {
+			try {
+				((IInternalFtpClient)Client).LogStatus(FtpTraceLevel.Verbose, "TLS shutdown callback failed", error);
+			}
+			catch (Exception) {
+				// A failing application logger must not prevent the remaining callbacks or socket cleanup.
+			}
+		}
+
 		//
 		// S Y N C
 		//
@@ -1833,17 +1870,8 @@ namespace FluentFTP {
 		/// Disconnects from server
 		/// </summary>
 		protected new void Dispose() {
-			if (IsControlConnection) {
-				if (Client.Status.NoopDaemonEnable) {
-					Client.Status.NoopDaemonEnable = false;
-					((IInternalFtpClient)Client).LogStatus(FtpTraceLevel.Verbose, "NoopDaemon disabled");
-				}
-			}
-			else if (!IsDisposed && !Client.Status.NoopDaemonCmdMode) {
-				Client.PendingDataReply = true;
-			}
-
-			ConnectionState = FtpConnectionState.Disconnected;
+			var callback = Client.Config.OnTlsUploadShutdown;
+			var context = PrepareForClose(callback != null);
 
 			string connText = IsControlConnection ? "control" : "data";
 			string reduText = this.IsDisposed ? " (redundant)" : string.Empty;
@@ -1854,6 +1882,16 @@ namespace FluentFTP {
 
 			if (m_sslStream != null) {          // Connection was a standard .NET SslStream (actually FtpSslStream)
 				DisposeSslStream();
+				if (context != null) {
+					foreach (Action<FtpTlsShutdownContext> handler in callback.GetInvocationList()) {
+						try {
+							handler(context);
+						}
+						catch (Exception ex) {
+							LogTlsShutdownError(ex);
+						}
+					}
+				}
 				DisposeNetStream();
 			}
 			else if (m_customStream != null) {  // Connection was a custom Stream (typically: FluentFTP.GnuTLS)
@@ -1871,6 +1909,7 @@ namespace FluentFTP {
 			m_customStream = null;
 			m_netStream = null;
 			m_socket = null;
+			m_disposedSocket = null;
 
 			IsDisposed = true;
 		}
@@ -1908,7 +1947,9 @@ namespace FluentFTP {
 
 		internal void DisposeSocket() {
 			try {
-				m_socket?.Dispose();
+				var socket = m_socket;
+				m_disposedSocket = socket;
+				socket?.Dispose();
 			}
 			catch (Exception ex) {
 				((IInternalFtpClient)Client).LogStatus(FtpTraceLevel.Verbose, "Caught SYNC SOCKET(Dispose) exception: " + ex.Message);
@@ -1958,17 +1999,8 @@ namespace FluentFTP {
 
 		private async Task DisposeAsyncCore(CancellationToken token) {
 #endif
-			if (IsControlConnection) {
-				if (Client.Status.NoopDaemonEnable) {
-					Client.Status.NoopDaemonEnable = false;
-					((IInternalFtpClient)Client).LogStatus(FtpTraceLevel.Verbose, "NoopDaemon disabled");
-				}
-			}
-			else if (!IsDisposed && !Client.Status.NoopDaemonCmdMode) {
-				Client.PendingDataReply = true;
-			}
-
-			ConnectionState = FtpConnectionState.Disconnected;
+			var callback = Client.Config.OnTlsUploadShutdownAsync;
+			var context = PrepareForClose(callback != null);
 
 			string connText = this.IsControlConnection ? "control" : "data";
 			string reduText = this.IsDisposed ? " (redundant)" : string.Empty;
@@ -1979,6 +2011,17 @@ namespace FluentFTP {
 
 			if (m_sslStream != null) {             // Connection was a standard .NET SslStream (actually FtpSslStream)
 				await DisposeSslStreamAsync();
+				if (context != null) {
+					// Invoking a multicast delegate directly would return only the last handler's task.
+					foreach (Func<FtpTlsShutdownContext, CancellationToken, Task> handler in callback.GetInvocationList()) {
+						try {
+							await handler(context, token);
+						}
+						catch (Exception ex) {
+							LogTlsShutdownError(ex);
+						}
+					}
+				}
 				await DisposeNetStreamAsync();
 			}
 			else if (m_customStream != null) {      // Connection was a custom Stream (typically: FluentFTP.GnuTLS)
@@ -1996,6 +2039,7 @@ namespace FluentFTP {
 			m_customStream = null;
 			m_netStream = null;
 			m_socket = null;
+			m_disposedSocket = null;
 
 			IsDisposed = true;
 		}

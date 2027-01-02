@@ -298,7 +298,7 @@ namespace FluentFTP {
 
 				// close stream before throwing error
 				try {
-					await AbandonTransferAsync(downStream as FtpDataStream);
+					await AbandonTransferAsync(downStream as FtpDataStream, token);
 				}
 				catch (Exception) {
 				}

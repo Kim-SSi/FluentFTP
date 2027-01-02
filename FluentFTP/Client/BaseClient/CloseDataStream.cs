@@ -76,7 +76,7 @@ namespace FluentFTP.Client.BaseClient {
 				// keepalives as high-level transfers, including during disposal.
 				if (!IsConnected) {
 					var pending = Status.NoopDaemonAnyNoops > 0;
-					await AbandonTransferAsync(stream);
+					await AbandonTransferAsync(stream, token);
 					token.ThrowIfCancellationRequested();
 					if (pending) {
 						throw new FtpCommandException(null, "Lost the control connection before receiving the transfer reply.");
@@ -93,7 +93,7 @@ namespace FluentFTP.Client.BaseClient {
 				}
 			}
 			catch (OperationCanceledException) {
-				await AbandonTransferAsync(stream);
+				await AbandonTransferAsync(stream, token);
 				throw;
 			}
 			catch (Exception ex) when (ex.IsSocketTimeout()) {

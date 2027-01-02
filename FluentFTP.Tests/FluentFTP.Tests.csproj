@@ -9,6 +9,7 @@
   </PropertyGroup>
 
   <ItemGroup>
+    <Compile Include="..\FluentFTP.CSharpExamples\TlsUploadShutdown.cs" Link="Examples\TlsUploadShutdown.cs" />
     <Compile Remove="testdata\**" />
     <EmbeddedResource Remove="testdata\**" />
     <None Remove="testdata\**" />

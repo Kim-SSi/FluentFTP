@@ -474,10 +474,11 @@ namespace FluentFTP.Client.BaseClient {
 			}
 		}
 
-		internal async Task AbandonTransferAsync(FtpDataStream stream) {
+		internal async Task AbandonTransferAsync(FtpDataStream stream, CancellationToken token = default) {
 			if (Status.NoopDaemonCmdMode && (stream == null || stream.IsDisposed)) {
 				return;
 			}
+			// Always finish cleanup, but let shutdown callbacks observe the caller's cancellation.
 			await m_daemonSemaphore.WaitAsync();
 			try {
 				try {
@@ -488,7 +489,7 @@ namespace FluentFTP.Client.BaseClient {
 				finally {
 					m_stream = null;
 					if (stream != null) {
-						await stream.DisposeAsync(CancellationToken.None);
+						await stream.DisposeAsync(token);
 					}
 				}
 			}
@@ -524,7 +525,7 @@ namespace FluentFTP.Client.BaseClient {
 				reply = await GetTransferReplyAsync(stream, token);
 			}
 			catch {
-				await AbandonTransferAsync(stream);
+				await AbandonTransferAsync(stream, token);
 				return;
 			}
 			if (throwOnFailure && reply.Code != null && !reply.Success) {
