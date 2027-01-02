@@ -42,21 +42,49 @@ namespace FluentFTP {
 				}
 			}
 
+			var wasOpeningDataStream = OpeningDataStream;
 			try {
-				// get file size if progress requested
-				long fileLen = 0;
+				// A full binary restart needs SIZE even without progress reporting.
+				bool validateRestart = restartPosition > 0 && stopPosition == 0 && Config.DownloadDataType == FtpDataType.Binary;
+				bool proxyRestart = restartPosition > 0 && IsProxy();
+				// Query SIZE in the requested transfer type for ranges, progress and full restarts.
+				if ((stopPosition > 0 || progress != null || validateRestart) && knownFileSize <= 0) {
+					// Finish any idle TYPE before checking the cached type, then protect SIZE through OpenDataStream.
+					m_daemonSemaphore.Wait();
+					OpeningDataStream = true;
+					m_daemonSemaphore.Release();
 
-				if (progress != null) {
-					fileLen = knownFileSize > 0 ? knownFileSize : GetFileSize(remotePath);
+					SetDataType(Config.DownloadDataType);
 				}
 
+				long remoteSize = 0;
+				// An estimated size (e.g. on z/OS) cannot bound a range or identify EOF.
+				bool alwaysReadToEnd = ServerHandler?.AlwaysReadToEnd(remotePath) == true;
+				// A resume already has a length to validate even without a progress callback.
+				bool needSize = stopPosition > 0 ? !alwaysReadToEnd : progress != null || validateRestart || (isAppend && knownFileSize > 0);
+				bool asciiRange = stopPosition > 0 && Config.DownloadDataType == FtpDataType.ASCII;
+				if (needSize && !proxyRestart && !(asciiRange && Status.FileSizeASCIINotSupported)) {
+					remoteSize = knownFileSize > 0 ? knownFileSize : GetFileSize(remotePath);
+					// SIZE can fall back to binary, which cannot bound an ASCII range.
+					if (asciiRange && Status.FileSizeASCIINotSupported) {
+						remoteSize = 0;
+					}
+				}
+
+				long fileLen = remoteSize;
 				// #690: honor the "stop position" if provided and if less than the file length
 				if (stopPosition > 0 && (fileLen <= 0 || stopPosition < fileLen)) {
 					fileLen = stopPosition;
 				}
 
 				// open the file for reading
-				downStream = OpenReadInternal(remotePath, Config.DownloadDataType, fileLen, restartPosition, false);
+				downStream = OpenDownloadStream(remotePath, proxyRestart ? -1 : remoteSize > 0 ? remoteSize : fileLen, restartPosition);
+				if (proxyRestart && !alwaysReadToEnd) {
+					// The proxy restart performed the authoritative SIZE lookup.
+					remoteSize = downStream.Length > 0 ? downStream.Length : Config.DownloadDataType == FtpDataType.Binary ? knownFileSize : 0;
+					fileLen = stopPosition > 0 && (remoteSize <= 0 || stopPosition < remoteSize)
+						? stopPosition : remoteSize;
+				}
 
 				// Fix: workaround for SOCKS4 and SOCKS4a proxies
 				if (restartPosition == 0) {
@@ -69,13 +97,12 @@ namespace FluentFTP {
 					}
 				}
 
-				// if the server has not provided a length for this file or
-				// if the mode is ASCII or
-				// if the server is IBM z/OS
-				// we read until EOF instead of reading a specific number of bytes
-				var readToEnd = (fileLen <= 0) ||
-								(Config.DownloadDataType == FtpDataType.ASCII && stopPosition == 0) ||
-								(ServerHandler != null && ServerHandler.AlwaysReadToEnd(remotePath));
+				// A reported SIZE can be smaller than the requested range. Only the stop position caps that read.
+				var readToEnd = remoteSize <= 0 || alwaysReadToEnd || Config.DownloadDataType == FtpDataType.ASCII;
+				// With no progress requested, a known resume length is a minimum, not a read limit.
+				long readLimit = stopPosition > 0 ? stopPosition : 0;
+				// An ASCII or estimated length cannot predict the final byte count.
+				long progressSize = (readLimit > 0 ? readLimit : readToEnd ? 0 : fileLen) - restartPosition;
 
 				const int rateControlResolution = 100;
 				var rateLimitBytes = Config.DownloadRateLimit != 0 ? (long)Config.DownloadRateLimit * 1024 : 0;
@@ -88,9 +115,9 @@ namespace FluentFTP {
 				var transferStarted = DateTime.Now;
 				var sw = new Stopwatch();
 
-				var earlySuccess = false;
-
-				Status.NoopDaemonAnyNoops = 0;
+				long lastResume = -1;
+				bool reading = true;
+				FtpReply confirmedReply = default;
 
 				// Fix #554: ability to download zero-byte files
 				if (Config.DownloadZeroByteFiles && outStream == null && localPath != null) {
@@ -98,17 +125,21 @@ namespace FluentFTP {
 					disposeOutStream = true;
 				}
 
-				// loop till entire file downloaded
-				while (offset < fileLen || readToEnd) {
+				// Retry only when a failed read can be resumed.
+				while (true) {
 					try {
+						((FtpDataStream)downStream).DisposeOnError = false;
 						// read a chunk of bytes from the FTP stream
-						var readBytes = 1;
 						long limitCheckBytes = 0;
-						int bytesToReadInBuffer = fileLen > 0 && buffer.Length > fileLen - offset ? (int)(fileLen - offset) : buffer.Length;
-
 						sw.Start();
-						while (bytesToReadInBuffer > 0 && (readBytes = downStream.Read(buffer, 0, bytesToReadInBuffer)) > 0 && (offset < fileLen || readToEnd)) {
+						while (readLimit <= 0 || offset < readLimit) {
+							int count = readLimit > 0 ? (int)Math.Min(buffer.Length, readLimit - offset) : buffer.Length;
+							int readBytes = downStream.Read(buffer, 0, count);
+							if (readBytes == 0) {
+								break;
+							}
 
+							reading = false;
 							// Fix #552: only create outstream when first bytes downloaded
 							if (outStream == null && localPath != null) {
 								outStream = FtpFileStream.GetFileWriteStream(this, localPath, false, 0, knownFileSize, isAppend, restartPosition);
@@ -120,11 +151,10 @@ namespace FluentFTP {
 							offset += readBytes;
 							bytesProcessed += readBytes;
 							limitCheckBytes += readBytes;
-							bytesToReadInBuffer = fileLen > 0 && buffer.Length > fileLen - offset ? (int)(fileLen - offset) : buffer.Length;
 
 							// send progress reports
 							if (progress != null) {
-								ReportProgress(progress, fileLen - restartPosition, offset, bytesProcessed, DateTime.Now - transferStarted, localPath, remotePath, metaProgress);
+								ReportProgress(progress, bytesProcessed > progressSize ? 0 : progressSize, offset, bytesProcessed, DateTime.Now - transferStarted, localPath, remotePath, metaProgress);
 							}
 
 							// honor the rate limit
@@ -139,48 +169,68 @@ namespace FluentFTP {
 									sw.Restart();
 								}
 							}
+							reading = true;
 						}
 
-						if (stopPosition != 0 && offset >= fileLen && !readToEnd) {
-							earlySuccess = true; // We should stop here
-							break;
-						}
-						// if we reach here means EOF encountered
-						// stop if we are in "read until EOF" mode
-						if (offset == fileLen || readToEnd) {
+						if (offset >= fileLen || readToEnd) {
+							// Report the actual length at EOF for a short range or an estimated SIZE.
+							if (progress != null && bytesProcessed > 0 && (offset < stopPosition || (readLimit == 0 && (bytesProcessed != progressSize || alwaysReadToEnd || Config.DownloadDataType == FtpDataType.ASCII)))) {
+								reading = false;
+								ReportProgress(progress, bytesProcessed, offset, bytesProcessed, DateTime.Now - transferStarted, localPath, remotePath, metaProgress);
+							}
 							break;
 						}
 
 						// zero return value (with no Exception) indicates EOS; so we should fail here and attempt to resume
-						throw new IOException($"Unexpected EOF for remote file {remotePath} [{offset}/{fileLen} bytes read]");
+						throw new EndOfStreamException($"Unexpected EOF for remote file {remotePath} [{offset}/{fileLen} bytes read]");
 					}
 					catch (IOException ex) {
 						LogWithPrefix(FtpTraceLevel.Verbose, "IOException in DownloadFileInternal", ex);
 
-						FtpReply exStatus = ((IInternalFtpClient)this).GetReplyInternal(LastCommandExecuted + ", after IOException", Status.NoopDaemonAnyNoops > 0, 10000);
-						if (exStatus.Code == "226") {
-							sw.Stop();
-							earlySuccess = true;
+						var reply = GetTransferReply((FtpDataStream)downStream, allowMissing: true);
+						bool timeoutComplete = ex.IsSocketTimeout() && !readToEnd && fileLen > 0 && offset == fileLen;
+						bool resetComplete = !ex.IsSocketTimeout() && !IsProxy() && ex.IsResumeAllowed() &&
+							stopPosition == 0 && Config.DownloadDataType == FtpDataType.Binary && !alwaysReadToEnd &&
+							downStream.Length > 0 && offset == downStream.Length;
+						if (reading && (reply.Code is "226" or "250") && (timeoutComplete || resetComplete)) {
+							// Some servers confirm completion but keep the data socket open.
+							confirmedReply = reply;
+							if (progress != null && bytesProcessed > 0 && bytesProcessed != progressSize) {
+								ReportProgress(progress, bytesProcessed, offset, bytesProcessed, DateTime.Now - transferStarted, localPath, remotePath, metaProgress);
+							}
 							break;
 						}
+						// After a clean EOF and a positive completion, retrying an overstated SIZE can append the file twice.
+						if (!reading || ex.IsSocketTimeout() || lastResume == offset || (ex is EndOfStreamException && reply.Success) ||
+							(stopPosition == 0 && !readToEnd && fileLen > 0 && offset == fileLen)) {
+							throw;
+						}
+						lastResume = offset;
 
 						// resume if server disconnected midway, or throw if there is an exception doing that as well
 						if (!ResumeDownload(remotePath, ref downStream, offset, ex)) {
 							sw.Stop();
 							throw;
 						}
+						// The file may have changed between the original SIZE and the resumed RETR.
+						if (Config.DownloadDataType == FtpDataType.Binary && !alwaysReadToEnd && downStream.Length > 0) {
+							remoteSize = downStream.Length;
+							fileLen = stopPosition > 0 && stopPosition < remoteSize ? stopPosition : remoteSize;
+							if (offset > fileLen || (offset == fileLen && !reply.Success)) throw new EndOfStreamException("Remote file changed while resuming download");
+							readToEnd = false;
+							progressSize = (readLimit > 0 ? readLimit : fileLen) - restartPosition;
+						}
 					}
 					catch (TimeoutException) {
-
-						// fix: attempting to download data after we reached the end of the stream
-						// often throws a timeout exception, so we silently absorb that here
-						if (offset >= fileLen && !readToEnd) {
+						var reply = GetTransferReply((FtpDataStream)downStream, allowMissing: true);
+						if (reading && !readToEnd && (reply.Code is "226" or "250") && fileLen > 0 && offset == fileLen) {
+							confirmedReply = reply;
+							if (progress != null && bytesProcessed > 0 && bytesProcessed != progressSize) {
+								ReportProgress(progress, bytesProcessed, offset, bytesProcessed, DateTime.Now - transferStarted, localPath, remotePath, metaProgress);
+							}
 							break;
 						}
-						else {
-							sw.Stop();
-							throw;
-						}
+						throw;
 					}
 				}
 
@@ -204,20 +254,13 @@ namespace FluentFTP {
 					disposeOutStream = false;
 				}
 
-				((FtpDataStream)downStream).ConnectionState = FtpConnectionState.PendingDisconnect;
-				((FtpDataStream)downStream).Dispose();
-
-				if (earlySuccess) {
-					return true;
-				}
-
-				// listen for a success/failure reply or out of band data (like NOOP responses)
-				// GetReply(true) means: Exhaust any NOOP responses
-				FtpReply status = ((IInternalFtpClient)this).GetReplyInternal(LastCommandExecuted, Status.NoopDaemonAnyNoops > 0);
+				// A partial download can trigger 426 or no reply. A stop at SIZE is a full download.
+				bool stoppedEarly = stopPosition > 0 && offset >= stopPosition && stopPosition != remoteSize;
+				FtpReply status = confirmedReply.Code != null ? confirmedReply : GetTransferReply((FtpDataStream)downStream, allowMissing: stoppedEarly);
 
 				// Fix #353: if server sends 550 or 5xx the transfer was received but could not be confirmed by the server
 				// Fix #509: if server sends 450 or 4xx the transfer was aborted or failed midway
-				if (status.Code != null && !status.Success) {
+				if (!status.Success && !(stoppedEarly && (status.Code == "426" || (status.Code == null && !LastTransferHadAmbiguousKeepalive)))) {
 					return false;
 				}
 
@@ -230,26 +273,7 @@ namespace FluentFTP {
 
 				return true;
 			}
-			catch (AuthenticationException) {
-				LogWithPrefix(FtpTraceLevel.Verbose, "Authentication error encountered downloading file");
-
-				FtpReply reply = ((IInternalFtpClient)this).GetReplyInternal(LastCommandExecuted, false, -1); // no exhaustNoop, but non-blocking
-				if (!reply.Success) {
-					throw new FtpCommandException(reply);
-				}
-				throw;
-			}
 			catch (Exception ex1) {
-				// close stream before throwing error
-				try {
-					if (downStream != null) {
-						((FtpDataStream)downStream).ConnectionState = FtpConnectionState.PendingDisconnect;
-						((FtpDataStream)downStream).Dispose();
-					}
-				}
-				catch (Exception) {
-				}
-
 				// Fix #552: close the filestream if it was created in this method
 				if (disposeOutStream) {
 					try {
@@ -258,6 +282,18 @@ namespace FluentFTP {
 					}
 					catch (Exception) {
 					}
+				}
+
+				if (ex1 is AuthenticationException) {
+					CloseFailedTransfer(downStream as FtpDataStream, throwOnFailure: true);
+					throw;
+				}
+
+				// close stream before throwing error
+				try {
+					AbandonTransfer(downStream as FtpDataStream);
+				}
+				catch (Exception) {
 				}
 
 				LogWithPrefix(FtpTraceLevel.Verbose, "Error encountered downloading file");
@@ -276,6 +312,32 @@ namespace FluentFTP {
 				// catch errors during download
 				throw new FtpException("Error while downloading the file from the server. See InnerException for more info.", ex1);
 			}
+			finally {
+				// Restore the guard even if TYPE or SIZE fails before the stream opens.
+				OpeningDataStream = wasOpeningDataStream;
+			}
+		}
+
+		// A high-level download must never append the start of the file when #887 suppresses REST.
+		private bool m_proxyRestartRequired;
+
+		private Stream OpenDownloadStream(string path, long length, long restart) {
+			m_proxyRestartRequired = restart > 0 && IsProxy();
+			try {
+				// For proxy restarts, check SIZE only once, after TYPE, when issuing REST.
+				if (m_proxyRestartRequired && length == 0) {
+					length = -1;
+				}
+				if (length == 0) {
+					using var setup = BeginDataStreamSetup();
+					SetDataType(Config.DownloadDataType);
+					return OpenReadInternal(path, Config.DownloadDataType, length, restart, false);
+				}
+				return OpenReadInternal(path, Config.DownloadDataType, length, restart, false);
+			}
+			finally {
+				m_proxyRestartRequired = false;
+			}
 		}
 
 		/// <summary>
@@ -286,16 +348,28 @@ namespace FluentFTP {
 				// if resume possible
 				if (ex.IsResumeAllowed()) {
 					// dispose the old bugged out stream
-					((FtpDataStream)downStream).ConnectionState = FtpConnectionState.PendingDisconnect;
-					((FtpDataStream)downStream).Dispose();
+					if (downStream is FtpDataStream data && !data.IsDisposed) {
+						data.ConnectionState = FtpConnectionState.PendingDisconnect;
+						data.Dispose();
+					}
 					LogWithPrefix(FtpTraceLevel.Info, "Attempting download resume from offset " + offset);
 
-					// create and return a new stream starting at the current remotePosition
-					downStream = OpenReadInternal(remotePath, Config.DownloadDataType, 0, offset, false);
-
-					// resume not allowed
+					if (IsProxy()) {
+						downStream = OpenDownloadStream(remotePath, 0, offset);
+					}
+					else {
+						using var setup = BeginDataStreamSetup();
+						SetDataType(Config.DownloadDataType);
+						bool authoritativeSize = Config.DownloadDataType == FtpDataType.Binary && ServerHandler?.AlwaysReadToEnd(remotePath) != true;
+						long currentSize = authoritativeSize ? GetFileSize(remotePath) : -1;
+						if (currentSize >= 0 && offset > 0 && offset >= currentSize) return false;
+						downStream = OpenDownloadStream(remotePath, currentSize > 0 ? currentSize : -1, offset);
+					}
 					return true;
 				}
+			}
+			catch (EndOfStreamException) when (offset > 0 && IsProxy()) {
+				return false;
 			}
 			catch (Exception resumeEx) {
 				throw new AggregateException("Additional error occured while trying to resume downloading the file '" + remotePath + "' from offset " + offset, new Exception[] { ex, resumeEx });

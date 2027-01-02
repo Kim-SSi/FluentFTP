@@ -65,6 +65,7 @@ namespace FluentFTP {
 
 			length = fileLen == 0 ? client.GetFileSize(path) : fileLen;
 
+			using var setup = BeginDataStreamSetup();
 			client.SetDataType(type);
 			stream = client.OpenDataStream("STOR " + path, 0);
 

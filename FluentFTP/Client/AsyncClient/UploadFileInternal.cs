@@ -177,11 +177,12 @@ namespace FluentFTP {
 				catch {
 				}
 
-				Status.NoopDaemonAnyNoops = 0;
 				bool reached100Percent = false;
 
 				// loop till entire file uploaded
 				while (localFileLen == 0 || localPosition < localFileLen) {
+					bool writing = false;
+					((FtpDataStream)upStream).DisposeOnError = false;
 					try {
 						// read a chunk of bytes from the file
 						int readBytes;
@@ -191,7 +192,9 @@ namespace FluentFTP {
 						sw.Start();
 						while ((readBytes = await fileData.ReadAsync(buffer, 0, buffer.Length, token)) > 0) {
 							// write chunk to the FTP stream
+							writing = true;
 							await upStream.WriteAsync(buffer, 0, readBytes, token);
+							writing = false;
 
 							// move file pointers ahead
 							localPosition += readBytes;
@@ -225,7 +228,7 @@ namespace FluentFTP {
 						// zero return value (with no Exception) indicates EOS; so we should terminate the outer loop here
 						break;
 					}
-					catch (IOException ex) {
+					catch (IOException ex) when (writing) {
 
 						// resume if server disconnected midway, or throw if there is an exception doing that as well
 						var resumeResult = await ResumeUploadAsync(remotePath, upStream, remotePosition, ex, token);
@@ -241,17 +244,6 @@ namespace FluentFTP {
 								throw;
 							}
 
-						}
-						else {
-							sw.Stop();
-							throw;
-						}
-					}
-					catch (TimeoutException) {
-						// fix: attempting to upload data after we reached the end of the stream
-						// often throws a timeout exception, so we silently absorb that here
-						if (localFileLen > 0 && localPosition >= localFileLen) {
-							break;
 						}
 						else {
 							sw.Stop();
@@ -298,16 +290,11 @@ namespace FluentFTP {
 				}
 				LogWithPrefix(FtpTraceLevel.Verbose, successText);
 
-				// disconnect FTP stream before exiting
-				await ((FtpDataStream)upStream).DisposeAsync(token);
-
-				// listen for a success/failure reply or out of band data (like NOOP responses)
-				// GetReply(true) means: Exhaust any NOOP responses
-				FtpReply status = await ((IInternalFtpClient)this).GetReplyInternal(token, LastCommandExecuted, Status.NoopDaemonAnyNoops > 0);
+				FtpReply status = await GetTransferReplyAsync((FtpDataStream)upStream, token);
 
 				// Fix #353: if server sends 550 or 5xx the transfer was received but could not be confirmed by the server
 				// Fix #509: if server sends 450 or 4xx the transfer was aborted or failed midway
-				if (status.Code != null && !status.Success) {
+				if (!status.Success) {
 					return FtpStatus.Failed;
 				}
 
@@ -320,24 +307,10 @@ namespace FluentFTP {
 
 				return FtpStatus.Success;
 			}
-			catch (AuthenticationException) {
-				LogWithPrefix(FtpTraceLevel.Verbose, "Authentication error encountered uploading file");
-
-				FtpReply reply = await ((IInternalFtpClient)this).GetReplyInternal(token, LastCommandExecuted, false, -1); // no exhaustNoop, but non-blocking
-				if (!reply.Success) {
-					throw new FtpCommandException(reply);
-				}
-				throw;
-			}
 			catch (Exception ex1) {
-				// close stream before throwing error
-				try {
-					if (upStream != null) {
-						((FtpDataStream)upStream).ConnectionState = FtpConnectionState.PendingDisconnect;
-						await ((FtpDataStream)upStream).DisposeAsync(token);
-					}
-				}
-				catch (Exception) {
+				await CloseFailedTransferAsync(upStream as FtpDataStream, token, throwOnFailure: ex1 is AuthenticationException);
+				if (ex1 is AuthenticationException) {
+					throw;
 				}
 
 				LogWithPrefix(FtpTraceLevel.Verbose, "Error encountered uploading file");
@@ -364,13 +337,10 @@ namespace FluentFTP {
 			try {
 				// if resume possible
 				if (ex.IsResumeAllowed()) {
-					// dispose the old bugged out stream
-					((FtpDataStream)upStream).ConnectionState = FtpConnectionState.PendingDisconnect;
-#if NET5_0_OR_GREATER || NETSTANDARD2_1_OR_GREATER
-					await ((FtpDataStream)upStream).DisposeAsync(token);
-#else
-					upStream.Dispose();
-#endif
+					// close the old stream and drain its pending reply before retrying
+					if (upStream is FtpDataStream data && !data.IsDisposed) {
+						await GetTransferReplyAsync(data, token, allowMissing: true);
+					}
 					LogWithPrefix(FtpTraceLevel.Info, "Attempting upload resume at position " + remotePosition);
 
 					// create and return a new stream starting at the current remotePosition
@@ -381,6 +351,9 @@ namespace FluentFTP {
 
 				// resume not allowed
 				return Tuple.Create(false, (Stream)null);
+			}
+			catch (OperationCanceledException) {
+				throw;
 			}
 			catch (Exception resumeEx) {
 				throw new AggregateException("Additional error occured while trying to resume uploading the file '" + remotePath + "' at position " + remotePosition, new Exception[] { ex, resumeEx });
