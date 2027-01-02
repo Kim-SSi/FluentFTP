@@ -1,84 +1,83 @@
 ﻿using System;
+using System.Collections.Generic;
+using System.Diagnostics;
 using System.Net;
 using System.Net.Sockets;
+using System.Threading;
 using System.Threading.Tasks;
 using Xunit;
 
 namespace FluentFTP.Tests.Unit {
-	public class TimeoutTests {
+	public class TimeoutTests : IAsyncLifetime {
 
-		private const int timeoutMillis = 2500;
+		private const int TimeoutMillis = 500;
+		private readonly TcpListener listener = new TcpListener(IPAddress.Loopback, 0);
+		private readonly List<TcpClient> connections = new List<TcpClient>();
+		private int Port => ((IPEndPoint)listener.LocalEndpoint).Port;
 
-		private void ValidateTime(DateTime callStart, string methodName) {
-			var maxElapsedMillis = (timeoutMillis + 500);
-			if ((DateTime.Now - callStart).TotalMilliseconds > maxElapsedMillis) {
-				Assert.Fail($"ConnectTimeout is being ignored with {methodName}() method!");
-			}
-			else {
-				Assert.True(true);
-			}
-		}
-
-		[Fact]
-		public void ConnectTimeout() {
-
-			var client = new FtpClient("test.github.com", new NetworkCredential("wrong", "password"));
-			client.Config.DataConnectionType = FtpDataConnectionType.PASVEX;
-			client.Config.ConnectTimeout = timeoutMillis;
-			var start = DateTime.Now;
+		public async Task InitializeAsync() {
 			try {
-				client.Connect();
-				Assert.Fail("Connect succeeded. Was supposed to time out.");
+				await FillQueueAsync();
 			}
-			catch (TimeoutException) {
-				ValidateTime(start, "Connect");
-			}
-		}
-
-		[Fact]
-		public async Task ConnectTimeoutAsync() {
-
-			var client = new AsyncFtpClient("test.github.com", new NetworkCredential("wrong", "password"));
-			client.Config.DataConnectionType = FtpDataConnectionType.PASVEX;
-			client.Config.ConnectTimeout = timeoutMillis;
-			var start = DateTime.Now;
-			try {
-				await client.Connect();
-				Assert.Fail("Connect succeeded. Was supposed to time out.");
-			}
-			catch (TimeoutException) {
-				ValidateTime(start, "ConnectAsync");
-			}
-			catch (SocketException sockEx) {
-				if (sockEx.Message?.Contains("Operation canceled", StringComparison.OrdinalIgnoreCase) == true) {
-					ValidateTime(start, "ConnectAsync");
-				}
+			catch {
+				await DisposeAsync();
 				throw;
 			}
 		}
 
+		private async Task FillQueueAsync() {
+			// Fill the accept queue so the next TCP connect stays pending.
+			// The effective backlog varies by OS.
+			listener.Start(1);
+			for (int i = 0; i < 8; i++) {
+				var connection = new TcpClient();
+				connections.Add(connection);
+				using var probe = new CancellationTokenSource(200);
+				try {
+					await connection.ConnectAsync(IPAddress.Loopback, Port, probe.Token);
+				}
+				catch (OperationCanceledException) when (i > 0 && probe.IsCancellationRequested) {
+					return;
+				}
+			}
+
+			Assert.Fail("Could not fill the loopback listener's accept queue.");
+		}
+
+		public Task DisposeAsync() {
+			listener.Stop();
+			foreach (var connection in connections) {
+				connection.Dispose();
+			}
+			return Task.CompletedTask;
+		}
+
+		[Fact]
+		public void ConnectTimeout() {
+			using var client = new FtpClient("127.0.0.1", Port);
+			client.Config.ConnectTimeout = TimeoutMillis;
+			var timer = Stopwatch.StartNew();
+			Assert.Throws<TimeoutException>(() => client.Connect());
+			Assert.InRange(timer.ElapsedMilliseconds, TimeoutMillis - 50, TimeoutMillis + 2500);
+		}
+
+		[Fact]
+		public async Task ConnectTimeoutAsync() {
+			await using var client = new AsyncFtpClient("127.0.0.1", Port);
+			client.Config.ConnectTimeout = TimeoutMillis;
+			var timer = Stopwatch.StartNew();
+			await Assert.ThrowsAsync<TimeoutException>(() => client.Connect());
+			Assert.InRange(timer.ElapsedMilliseconds, TimeoutMillis - 50, TimeoutMillis + 2500);
+		}
+
 		[Fact]
 		public async Task ConnectTimeoutAsyncCancel() {
-
-			var client = new AsyncFtpClient("test.github.com", new NetworkCredential("wrong", "password"));
-			client.Config.DataConnectionType = FtpDataConnectionType.PASVEX;
-			client.Config.ConnectTimeout = timeoutMillis;
-			var tokenSource = new System.Threading.CancellationTokenSource(1000);
-			var token = tokenSource.Token;
-			var start = DateTime.Now;
-			try {
-				await client.Connect(token);
-				Assert.Fail("Connect succeeded. Was supposed to time out.");
-			}
-			catch (OperationCanceledException) {
-				Assert.True(true, "This is what we expect.");
-			}
-			catch (TimeoutException) {
-				Assert.Fail("We should get an OperationCanceledException here.");
-			}
-			catch (SocketException) {
-				Assert.Fail("We should get an OperationCanceledException here.");
-			}
+			await using var client = new AsyncFtpClient("127.0.0.1", Port);
+			client.Config.ConnectTimeout = TimeoutMillis;
+			using var cancel = new CancellationTokenSource(100);
+			var error = await Assert.ThrowsAnyAsync<OperationCanceledException>(() => client.Connect(cancel.Token));
+			Assert.True(cancel.IsCancellationRequested);
+			Assert.Equal(cancel.Token, error.CancellationToken);
 		}
 	}
 }
