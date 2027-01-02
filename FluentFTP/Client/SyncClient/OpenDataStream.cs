@@ -4,6 +4,7 @@ using System.Net.Sockets;
 using System.Text.RegularExpressions;
 using System.Linq;
 using System.Net;
+using FluentFTP.Exceptions;
 using FluentFTP.Helpers;
 using System.Threading;
 using System.Threading.Tasks;
@@ -65,5 +66,26 @@ namespace FluentFTP {
 			return stream;
 		}
 
+		private void RestartDataStream(FtpDataStream stream, long restart) {
+			try {
+				// #887: suppress a proxy restart at a known EOF. Unknown SIZE still needs REST.
+				if (IsProxy()) {
+					var length = GetFileSize(LastStreamPath);
+					if (length >= 0 && restart >= length) {
+						return;
+					}
+				}
+
+				var reply = Execute("REST " + restart);
+				if (!reply.Success) {
+					throw new FtpCommandException(reply);
+				}
+			}
+			catch {
+				// No transfer started. Release the passive socket or active listener without reading a reply.
+				stream.Dispose();
+				throw;
+			}
+		}
 	}
 }

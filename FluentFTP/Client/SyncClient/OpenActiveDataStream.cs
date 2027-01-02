@@ -81,23 +81,7 @@ namespace FluentFTP {
 			}
 
 			if (restart > 0) {
-				// Fix for #887: When downloading through SOCKS proxy, the restart param is incorrect and needs to be ignored.
-				// Restart is set to the length of the already downloaded file (i.e. if the file is 1000 bytes, it restarts with restart parameter 1000 or 1001 after file is successfully downloaded)
-				if (IsProxy()) {
-					var length = GetFileSize(LastStreamPath);
-					if (restart < length) {
-						reply = Execute("REST " + restart);
-						if (!reply.Success) {
-							throw new FtpCommandException(reply);
-						}
-					}
-				}
-				else {
-					// Note: If this implementation causes an issue with non-proxy downloads too then we need to use the above implementation for all clients.
-					if (!(reply = Execute("REST " + restart)).Success) {
-						throw new FtpCommandException(reply);
-					}
-				}
+				RestartDataStream(stream, restart);
 			}
 
 			if (!(reply = Execute(command)).Success) {
