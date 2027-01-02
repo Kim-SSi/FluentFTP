@@ -6,6 +6,33 @@ using static FluentFTP.Tests.Unit.LoopbackTransfer;
 
 namespace FluentFTP.Tests.Unit {
 	public class DownloadRangeTests {
+		private sealed class EstimatedSizeServer : FluentFTP.Servers.FtpBaseServer {
+			public override bool AlwaysReadToEnd(string remotePath) => true;
+		}
+
+		[Theory]
+		[InlineData(false, false, 4)]
+		[InlineData(true, false, 4)]
+		[InlineData(false, false, null)]
+		[InlineData(true, false, null)]
+		[InlineData(false, true, 4)]
+		[InlineData(true, true, 4)]
+		public Task EstimatedProgressUsesActualLengthAtEof(bool asynchronous, bool estimated, int? size) =>
+			RunTest(asynchronous, new TestOptions {
+				AdvertiseSize = true, SizeResponse = size, Replies = "226 Complete"
+			}, async (client, progress, token) => {
+				if (estimated) client.ServerHandler = new EstimatedSizeServer();
+				else client.Config.DownloadDataType = FtpDataType.ASCII;
+				client.Config.TransferChunkSize = 4;
+				Assert.Equal(Payload, await DownloadBytes(client, token, progress));
+				Assert.True(progress.Reports.Count > 1);
+				for (int i = 0; i < progress.Reports.Count - 1; i++) {
+					Assert.Equal(-1, progress.Reports[i].Progress);
+					Assert.Equal(TimeSpan.Zero, progress.Reports[i].ETA);
+				}
+				Assert.Equal(100.0, progress.Reports[^1].Progress);
+			});
+
 		[Theory]
 		[InlineData(false, 4)]
 		[InlineData(true, 4)]

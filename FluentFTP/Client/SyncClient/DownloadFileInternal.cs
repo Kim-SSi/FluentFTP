@@ -90,7 +90,8 @@ namespace FluentFTP {
 				// A reported SIZE can be smaller than the requested range. Only the stop position caps that read.
 				var readToEnd = remoteSize <= 0 || alwaysReadToEnd || Config.DownloadDataType == FtpDataType.ASCII;
 				long readLimit = stopPosition > 0 ? stopPosition : (readToEnd ? 0 : fileLen);
-				long progressSize = (stopPosition > 0 ? stopPosition : fileLen) - restartPosition;
+				// An ASCII or estimated length cannot predict the final byte count.
+				long progressSize = readLimit - restartPosition;
 
 				const int rateControlResolution = 100;
 				var rateLimitBytes = Config.DownloadRateLimit != 0 ? (long)Config.DownloadRateLimit * 1024 : 0;
@@ -160,8 +161,8 @@ namespace FluentFTP {
 						}
 
 						if (offset >= fileLen || readToEnd) {
-							// EOF can finish a range before the requested stop.
-							if (progress != null && offset < stopPosition && bytesProcessed > 0) {
+							// Report the actual length at EOF for a short range or an estimated SIZE.
+							if (progress != null && bytesProcessed > 0 && (offset < stopPosition || (readLimit == 0 && (remoteSize > 0 || alwaysReadToEnd || Config.DownloadDataType == FtpDataType.ASCII)))) {
 								reading = false;
 								ReportProgress(progress, bytesProcessed, offset, bytesProcessed, DateTime.Now - transferStarted, localPath, remotePath, metaProgress);
 							}
