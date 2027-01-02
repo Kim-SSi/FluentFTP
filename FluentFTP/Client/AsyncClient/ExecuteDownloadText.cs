@@ -36,6 +36,7 @@ namespace FluentFTP {
 		protected async Task<List<string>> ExecuteDownloadTextInternal(string command, bool retry, CancellationToken token) {
 
 			List<string> rawlisting = new List<string> { "Lines captured:" };
+			bool readCompleted = false;
 
 			try {
 				// read in raw command output from data stream
@@ -71,6 +72,7 @@ namespace FluentFTP {
 								}
 							}
 
+							readCompleted = true;
 							Log(FtpTraceLevel.Verbose, "-----------------------------------------");
 						}
 						finally {
@@ -93,6 +95,9 @@ namespace FluentFTP {
 			catch (FtpCommandException ftpEx) {
 				// Fix for #589 - CompletionCode is null
 				if (ftpEx.CompletionCode == null) {
+					if (retry && !readCompleted && !IsConnected) {
+						return await ExecuteDownloadTextInternal(command, false, token);
+					}
 					throw new FtpException(ftpEx.Message, ftpEx);
 				}
 				// Some FTP servers throw 550 for empty folders. Absorb these.
@@ -104,7 +109,7 @@ namespace FluentFTP {
 				// Some FTP servers forcibly close the connection, we absorb these errors,
 				// unless we have lost the control connection itself
 				if (!IsConnected) {
-					if (retry) {
+					if (retry && !readCompleted) {
 						// retry once more, but do not go into a infinite recursion loop here
 						// note: this will cause an automatic reconnect in Execute(...)
 						Log(FtpTraceLevel.Verbose, "Warning:  Retry ExecuteMultiline once more due to control connection disconnect");
@@ -116,7 +121,7 @@ namespace FluentFTP {
 				}
 
 				// Fix #410: Retry if its a temporary failure ("Received an unexpected EOF or 0 bytes from the transport stream")
-				if (retry && ioEx.Message.ContainsAnyCI(ServerStringModule.unexpectedEOF)) {
+				if (retry && !readCompleted && ioEx.Message.ContainsAnyCI(ServerStringModule.unexpectedEOF)) {
 					// retry once more, but do not go into a infinite recursion loop here
 					Log(FtpTraceLevel.Verbose, "Warning:  Retry ExecuteMultiline once more due to unexpected EOF");
 					return await ExecuteDownloadTextInternal(command, false, token);

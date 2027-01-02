@@ -318,6 +318,7 @@ namespace FluentFTP {
 		protected async Task<List<string>> GetListingInternal(string listcmd, FtpListOption options, bool retry, CancellationToken token) {
 			var rawlisting = new List<string>();
 			var isUseStat = options.HasFlag(FtpListOption.UseStat);
+			bool readCompleted = false;
 
 			// Get the file listing in the desired format
 			await SetDataTypeNoLockAsync(Config.ListingDataType, token);
@@ -378,6 +379,7 @@ namespace FluentFTP {
 									}
 								}
 
+								readCompleted = true;
 								Log(FtpTraceLevel.Verbose, "-----------------------------------------");
 							}
 							finally {
@@ -401,6 +403,9 @@ namespace FluentFTP {
 			catch (FtpCommandException ftpEx) {
 				// Fix for #589 - CompletionCode is null
 				if (ftpEx.CompletionCode == null) {
+					if (retry && !isUseStat && !readCompleted && !IsConnected) {
+						return await GetListingInternal(listcmd, options, false, token);
+					}
 					throw new FtpException(ftpEx.Message + " - Try using FtpListOption.UseStat which might fix this.", ftpEx);
 				}
 				// Some FTP servers throw 550 for empty folders. Absorb these.
@@ -409,6 +414,11 @@ namespace FluentFTP {
 				}
 			}
 			catch (IOException ioEx) {
+				// A failure collecting the final reply must not replay a completed LIST.
+				if (readCompleted) {
+					throw;
+				}
+
 				// Some FTP servers forcibly close the connection, we absorb these errors,
 				// unless we have lost the control connection itself
 				if (!IsConnected) {
