@@ -284,6 +284,9 @@ namespace FluentFTP {
 			}
 		}
 
+		// High-level transfers own data stream cleanup and the pending transfer reply.
+		internal bool DisposeOnError { get; set; } = true;
+
 		private int m_writeTimeout = Timeout.Infinite;
 
 		/// <summary>
@@ -591,11 +594,19 @@ namespace FluentFTP {
 #if NETSTANDARD2_1 || NET5_0_OR_GREATER
 					return await BaseStream.ReadAsync(buffer.AsMemory(offset, count), timeoutSrc.Token);
 #else
+					// Older NetworkStream implementations cannot interrupt an in-flight read.
+					if (!DisposeOnError) {
+						var read = await EnableCancellation(BaseStream.ReadAsync(buffer, offset, count, timeoutSrc.Token), timeoutSrc.Token, DisposeSocket);
+						timeoutSrc.Token.ThrowIfCancellationRequested();
+						return read;
+					}
 					return await BaseStream.ReadAsync(buffer, offset, count, timeoutSrc.Token);
 #endif
 				}
 				catch {
-					await CloseAsync(token);
+					if (DisposeOnError) {
+						await CloseAsync(token);
+					}
 
 					// token for Cancellation triggered and caused the exception
 					if (token.IsCancellationRequested) {

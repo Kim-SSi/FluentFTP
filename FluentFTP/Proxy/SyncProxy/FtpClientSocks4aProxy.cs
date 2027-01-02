@@ -1,7 +1,5 @@
 ﻿using FluentFTP.Proxy.Socks;
 using FluentFTP.Client.BaseClient;
-using System.Threading;
-using System.Threading.Tasks;
 
 namespace FluentFTP.Proxy.SyncProxy {
 
@@ -25,20 +23,12 @@ namespace FluentFTP.Proxy.SyncProxy {
 		}
 
 		/// <summary>
-		/// Called during Connect(). Typically extended by FTP proxies.
-		/// </summary>
-		protected override void Handshake() {
-			((IInternalFtpClient)this).GetBaseStream().Read(new byte[6], 0, 6);
-			base.Handshake();
-		}
-
-		/// <summary>
 		/// Connect
 		/// </summary>
 		/// <param name="stream"></param>
 		protected override void Connect(FtpSocketStream stream) {
 			base.Connect(stream);
-			var proxy = new Socks4aProxy(Host, Port, stream);
+			var proxy = new Socks4Proxy(Host, Port, stream, useHostName: true);
 			proxy.Connect();
 		}
 
@@ -51,7 +41,7 @@ namespace FluentFTP.Proxy.SyncProxy {
 		/// <param name="ipVersions"></param>
 		protected override void Connect(FtpSocketStream stream, string host, int port, FtpIpVersion ipVersions) {
 			base.Connect(stream);
-			var proxy = new Socks4aProxy(Host, port, stream);
+			var proxy = new Socks4Proxy(Host, port, stream, useHostName: true);
 			proxy.Connect();
 		}
 
