@@ -236,6 +236,209 @@ namespace FluentFTP.Tests.Unit {
 			}
 		}
 
+		public class PartialDownloads {
+			private sealed class EstimatedSizeServer : FluentFTP.Servers.FtpBaseServer {
+				public override bool AlwaysReadToEnd(string remotePath) => true;
+			}
+
+			[Theory]
+			[InlineData(false, 0, 10)]
+			[InlineData(true, 1, 10)]
+			[InlineData(false, 1, 8)]
+			[InlineData(true, 0, 8)]
+			[InlineData(false, 0, 20)]
+			[InlineData(true, 1, 20)]
+			public Task RangeIgnoresEstimatedSize(bool asynchronous, int keepalives, int stopPosition) =>
+				RunTest(asynchronous, new TestOptions {
+					SizeResponse = 8,
+					Keepalives = keepalives,
+					Replies = (stopPosition == 8 ? "426 Aborted" : "226 Complete") + (keepalives > 0 ? "\r\n200 OK" : "")
+				}, async (client, _, token) => {
+					client.ServerHandler = new EstimatedSizeServer();
+					Assert.Equal(Payload[..Math.Min(stopPosition, Payload.Length)], await DownloadBytes(client, token, stopPosition: stopPosition));
+				});
+
+			[Theory]
+			[InlineData(false, false, 0)]
+			[InlineData(true, false, 1)]
+			[InlineData(false, true, 1)]
+			[InlineData(true, true, 0)]
+			[InlineData(false, true, 0, 8)]
+			[InlineData(true, true, 1, 8)]
+			public Task AsciiRangeIgnoresBinarySize(bool asynchronous, bool fallback, int keepalives, int stopPosition = 10) =>
+				RunTest(asynchronous, new TestOptions {
+					SizeResponse = 8,
+					AsciiSizeResponse = fallback ? "550 SIZE not allowed in ASCII mode" : "213 16",
+					Keepalives = keepalives,
+					Replies = (stopPosition == 8 ? "426 Aborted" : "226 Complete") + (keepalives > 0 ? "\r\n200 OK" : "")
+				}, async (client, _, token) => {
+					if (client is AsyncFtpClient ac) await ac.Execute("TYPE I", token);
+					else ((FtpClient)client).Execute("TYPE I");
+					client.Config.DownloadDataType = FtpDataType.ASCII;
+					Assert.Equal(Payload[..stopPosition], await DownloadBytes(client, token, stopPosition: stopPosition));
+					Assert.Equal(fallback, client.Status.FileSizeASCIINotSupported);
+				});
+
+			[Theory]
+			[InlineData(false, false)]
+			[InlineData(true, false)]
+			[InlineData(false, true)]
+			[InlineData(true, true)]
+			public Task IdleTypeCannotChangeRangeSize(bool asynchronous, bool alreadySending) =>
+				RunTest(asynchronous, new TestOptions {
+					SizeResponse = Payload.Length,
+					AsciiSizeResponse = "213 20",
+					Keepalives = 1,
+					Replies = "426 Aborted\r\n200 OK"
+				}, async (client, _, token) => {
+					var idleStarted = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+					client.LegacyLogger = (_, message) => {
+						if (alreadySending && message.Contains("TYPE A")) {
+							idleStarted.TrySetResult(true);
+							Thread.Sleep(750);
+						}
+						if (!alreadySending && message.Contains("GetFileSize(")) {
+							// Give the idle daemon a chance to change TYPE before SIZE.
+							Thread.Sleep(1750);
+						}
+					};
+					if (alreadySending) {
+						// Start with binary cached and an idle TYPE A still in flight.
+						if (client is AsyncFtpClient ac) await ac.Execute("TYPE I", token);
+						else ((FtpClient)client).Execute("TYPE I");
+					}
+					client.Config.NoopInactiveCommands = new List<string> { "TYPE A" };
+					if (alreadySending) await idleStarted.Task.WaitAsync(token);
+
+					Assert.Null(await DownloadBytes(client, token, stopPosition: Payload.Length));
+					Assert.Equal("426", client.LastReply.Code);
+				});
+
+			private sealed class ListingSizeServer : FluentFTP.Servers.FtpBaseServer {
+				public override bool IsCustomFileSize() => true;
+
+				public override long GetFileSize(FtpClient client, string path) {
+					client.GetNameListing("/");
+					Thread.Sleep(1750);
+					return long.Parse(client.Execute("SIZE " + path).Message);
+				}
+
+				public override async Task<long> GetFileSizeAsync(AsyncFtpClient client, string path, CancellationToken token) {
+					await client.GetNameListing("/", token);
+					await Task.Delay(1750, token);
+					return long.Parse((await client.Execute("SIZE " + path, token)).Message);
+				}
+			}
+
+			[Theory]
+			[InlineData(false)]
+			[InlineData(true)]
+			public Task NestedListingPreservesRangeType(bool asynchronous) {
+				int transfers = 0;
+				return RunTest(asynchronous, new TestOptions {
+					SizeResponse = Payload.Length,
+					AsciiSizeResponse = "213 20",
+					Keepalives = 1,
+					OnAfterData = (writer, _, _) => writer.WriteLineAsync(++transfers == 1 ? "226 Complete\r\n200 OK" : "426 Aborted\r\n200 OK")
+				}, async (client, _, token) => {
+					client.ServerHandler = new ListingSizeServer();
+					client.Config.ListingDataType = FtpDataType.Binary;
+					client.Config.NoopInactiveCommands = new List<string> { "TYPE A" };
+					Assert.Null(await DownloadBytes(client, token, stopPosition: Payload.Length));
+					Assert.Equal("426", client.LastReply.Code);
+					Assert.Equal(2, transfers);
+				});
+			}
+
+			[Theory]
+			[InlineData(false)]
+			[InlineData(true)]
+			public Task FailedRangeSetupRestoresIdleKeepalives(bool asynchronous) {
+				var idle = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+				return RunTest(asynchronous, new TestOptions {
+					SizeResponse = Payload.Length,
+					Keepalives = 1,
+					OnNoop = async (writer, _) => {
+						await writer.WriteLineAsync("200 OK");
+						idle.TrySetResult(true);
+					}
+				}, async (client, _, token) => {
+					client.LegacyLogger = (_, message) => {
+						if (message.Contains("GetFileSize(")) throw new IOException("SIZE interrupted");
+					};
+					Assert.Null(await DownloadBytes(client, token, stopPosition: Payload.Length));
+					client.Config.NoopInactiveCommands = new List<string> { "NOOP" };
+					await idle.Task.WaitAsync(token);
+				});
+			}
+
+			[Theory]
+			[InlineData(false)]
+			[InlineData(true)]
+			public Task StatCannotHidePartialDownloadDenial(bool asynchronous) =>
+				RunTest(asynchronous, new TestOptions {
+					SizeResponse = Payload.Length,
+					Keepalives = 1,
+					KeepaliveCommand = "STAT",
+					Replies = "211 Ready\r\n550 Denied",
+					ReplyToProbe = false,
+					ExpectReconnect = true
+				}, async (client, _, token) => {
+					Assert.Null(await DownloadBytes(client, token, stopPosition: 8));
+					Assert.Equal("550", client.LastReply.Code);
+				});
+
+			[Theory]
+			[InlineData(false, "426", 0, true)]
+			[InlineData(true, "426", 0, true)]
+			[InlineData(false, "426", 1, true)]
+			[InlineData(true, "426", 1, true)]
+			[InlineData(false, null, 0, true)]
+			[InlineData(true, null, 0, true)]
+			[InlineData(false, null, 1, true)]
+			[InlineData(true, null, 1, true)]
+			[InlineData(false, "451", 0, false)]
+			[InlineData(true, "550", 0, false)]
+			[InlineData(false, "426", 0, false, 16)]
+			[InlineData(true, "426", 0, false, 16)]
+			[InlineData(false, "426", 1, false, 16)]
+			[InlineData(true, "426", 1, false, 16)]
+			[InlineData(false, null, 0, false, 16)]
+			[InlineData(true, null, 0, false, 16)]
+			[InlineData(false, null, 1, false, 16)]
+			[InlineData(true, null, 1, false, 16)]
+			public async Task PartialRangeStopPositionHandling(bool asynchronous, string? code, int keepalives, bool expectSuccess, int stopPosition = 8) {
+				bool reportProgress = keepalives == 0 && stopPosition < Payload.Length;
+				bool queriedSize = false;
+				await RunTest(asynchronous, new TestOptions {
+					SizeResponse = Payload.Length,
+					OnSize = () => queriedSize = true,
+					Keepalives = keepalives,
+					Replies = code == null ? "" : (keepalives > 0 ? code + " Aborted\r\n200 OK" : code + " Aborted"),
+					ReplyToProbe = code != null,
+					ExpectReconnect = code == null
+				}, async (client, progress, token) => {
+					if (!expectSuccess && code == null && keepalives == 0) {
+						// As with a full download, a sync NetworkStream reports an IOException,
+						// while a timed-out async read reports a TimeoutException.
+						if (asynchronous) {
+							var error = await Assert.ThrowsAsync<FtpException>(() => DownloadBytes(client, token, null, stopPosition));
+							Assert.IsType<TimeoutException>(error.InnerException);
+						}
+						else {
+							Assert.Null(await DownloadBytes(client, token, null, stopPosition));
+						}
+						Assert.False(client.IsConnected);
+						return;
+					}
+					var bytes = await DownloadBytes(client, token, reportProgress ? progress : null, stopPosition);
+					Assert.Equal(expectSuccess ? Payload[..stopPosition] : null, bytes);
+					Assert.Equal(code, client.LastReply.Code);
+				});
+				Assert.True(queriedSize);
+			}
+		}
+
 		public class KeepaliveLifecycle {
 			private sealed class InterruptedProgress : IProgress<FtpProgress> {
 				private readonly UploadProgress m_progress;

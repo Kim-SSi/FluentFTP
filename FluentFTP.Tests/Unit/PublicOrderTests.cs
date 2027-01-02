@@ -40,6 +40,24 @@ namespace FluentFTP.Tests.Unit {
         [Theory]
         [InlineData(false)]
         [InlineData(true)]
+        public Task MissingSizeReplyCannotConfirmShortRange(bool asyncMode) =>
+            RunTest(asyncMode, new TestOptions {
+                Keepalives = 1,
+                KeepaliveCommand = "SIZE /busy",
+                Replies = "450 Transfer denied",
+                ExpectReconnect = true,
+                ReadTimeoutMs = 350,
+                OnDownloadData = async (stream, _, reader, _, token) => {
+                    Assert.Equal("SIZE /busy", await reader.ReadLineAsync().WaitAsync(token));
+                    await stream.WriteAsync(Payload, 0, 4, token);
+                }
+            }, async (client, progress, token) => {
+                Assert.Null(await DownloadBytes(client, token, progress, stopPosition: 4));
+            });
+
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
         public Task ClosingProbeCannotUndoConfirmedDownload(bool asyncMode) =>
             RunTest(asyncMode, new TestOptions {
                 Keepalives = 1,
