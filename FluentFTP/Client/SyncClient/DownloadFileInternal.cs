@@ -42,7 +42,18 @@ namespace FluentFTP {
 				}
 			}
 
+			var wasOpeningDataStream = OpeningDataStream;
 			try {
+				// Query SIZE in the requested transfer type for progress.
+				if (progress != null && knownFileSize <= 0) {
+					// Finish any idle TYPE before checking the cached type, then protect SIZE through OpenDataStream.
+					m_daemonSemaphore.Wait();
+					OpeningDataStream = true;
+					m_daemonSemaphore.Release();
+
+					SetDataType(Config.DownloadDataType);
+				}
+
 				// Estimated lengths cannot cap a requested range.
 				bool alwaysReadToEnd = ServerHandler?.AlwaysReadToEnd(remotePath) == true;
 				long fileLen = 0;
@@ -256,6 +267,10 @@ namespace FluentFTP {
 
 				// catch errors during download
 				throw new FtpException("Error while downloading the file from the server. See InnerException for more info.", ex1);
+			}
+			finally {
+				// Restore the guard even if TYPE or SIZE fails before the stream opens.
+				OpeningDataStream = wasOpeningDataStream;
 			}
 		}
 
