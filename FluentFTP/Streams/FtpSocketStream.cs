@@ -268,6 +268,9 @@ namespace FluentFTP {
 			set => throw new InvalidOperationException();
 		}
 
+		// A transfer reply can span several lines. Bound all their reads by one deadline.
+		internal int? ReadDeadline { get; set; }
+
 		private int m_readTimeout = Timeout.Infinite;
 
 		/// <summary>
@@ -283,6 +286,9 @@ namespace FluentFTP {
 				}
 			}
 		}
+
+		// High-level transfers own data stream cleanup and the pending transfer reply.
+		internal bool DisposeOnError { get; set; } = true;
 
 		private int m_writeTimeout = Timeout.Infinite;
 
@@ -505,7 +511,16 @@ namespace FluentFTP {
 		/// </summary>
 		private void TrackConfigChanges() {
 			if (IsControlConnection) {
-				ReadTimeout = Client.Config.ReadTimeout;
+				if (ReadDeadline.HasValue) {
+					int remaining = unchecked(ReadDeadline.Value - Environment.TickCount);
+					if (remaining <= 0) {
+						throw new TimeoutException();
+					}
+					ReadTimeout = remaining;
+				}
+				else {
+					ReadTimeout = Client.Config.ReadTimeout;
+				}
 				WriteTimeout = Client.Config.WriteTimeout;
 			}
 			else {
@@ -539,7 +554,9 @@ namespace FluentFTP {
 			ar = BaseStream.BeginRead(buffer, offset, count, null, null);
 			bool success = ar.AsyncWaitHandle.WaitOne(m_readTimeout, true);
 			if (!success) {
-				Close();
+				if (DisposeOnError) {
+					Close();
+				}
 				throw new TimeoutException("Timed out trying to read data from the socket stream!");
 			}
 			else if (Type.GetType("Mono.Runtime") == null) {
@@ -591,15 +608,23 @@ namespace FluentFTP {
 #if NETSTANDARD2_1 || NET5_0_OR_GREATER
 					return await BaseStream.ReadAsync(buffer.AsMemory(offset, count), timeoutSrc.Token);
 #else
+					// Older NetworkStream implementations cannot interrupt an in-flight read.
+					if (ReadDeadline.HasValue || !DisposeOnError) {
+						var read = await EnableCancellation(BaseStream.ReadAsync(buffer, offset, count, timeoutSrc.Token), timeoutSrc.Token, DisposeSocket);
+						timeoutSrc.Token.ThrowIfCancellationRequested();
+						return read;
+					}
 					return await BaseStream.ReadAsync(buffer, offset, count, timeoutSrc.Token);
 #endif
 				}
 				catch {
-					await CloseAsync(token);
+					if (DisposeOnError) {
+						await CloseAsync(token);
+					}
 
 					// token for Cancellation triggered and caused the exception
 					if (token.IsCancellationRequested) {
-						throw new OperationCanceledException("Cancelled read from socket stream");
+						throw new OperationCanceledException("Cancelled read from socket stream", token);
 					}
 
 					// token for Timeout triggered and caused the exception
@@ -635,11 +660,13 @@ namespace FluentFTP {
 					return await BaseStream.ReadAsync(buffer, timeoutSrc.Token);
 				}
 				catch {
-					await CloseAsync(token);
+					if (DisposeOnError) {
+						await CloseAsync(token);
+					}
 
 					// token for Cancellation triggered and caused the exception
 					if (token.IsCancellationRequested) {
-						throw new OperationCanceledException("Cancelled read from socket stream");
+						throw new OperationCanceledException("Cancelled read from socket stream", token);
 					}
 
 					// token for Timeout triggered and caused the exception
@@ -817,8 +844,10 @@ namespace FluentFTP {
 			ar = BaseStream.BeginWrite(buffer, offset, count, null, null);
 			bool success = ar.AsyncWaitHandle.WaitOne(m_writeTimeout, true);
 			if (!success) {
-			    ConnectionState = FtpConnectionState.PendingDisconnect;
-				Close();
+				if (DisposeOnError) {
+					ConnectionState = FtpConnectionState.PendingDisconnect;
+					Close();
+				}
 				throw new TimeoutException("Timed out trying to write data to the socket stream!");
 			}
 			else if (Type.GetType("Mono.Runtime") == null) {
@@ -1073,11 +1102,6 @@ namespace FluentFTP {
 			m_lastActivity = DateTime.UtcNow;
 
 			ConnectionState = FtpConnectionState.Connected;
-
-			if (!IsControlConnection) {
-				// the NOOP daemon needs to know this
-				Client.Status.NoopDaemonCmdMode = false;
-			}
 		}
 
 		/// <summary>
@@ -1242,11 +1266,6 @@ namespace FluentFTP {
 			m_lastActivity = DateTime.UtcNow;
 
 			ConnectionState = FtpConnectionState.Connected;
-
-			if (!IsControlConnection) {
-				// the NOOP daemon needs to know this
-				Client.Status.NoopDaemonCmdMode = false;
-			}
 		}
 
 		/// <summary>
@@ -1624,6 +1643,19 @@ namespace FluentFTP {
 			}
 		}
 
+		internal IAsyncResult BeginAccept() => BeginAccept(null, null);
+
+		internal void EndAccept(IAsyncResult ar, int timeout) {
+			ar.AsyncWaitHandle.WaitOne(timeout);
+			if (Type.GetType("Mono.Runtime") == null) {
+				ar.AsyncWaitHandle.Close(); // Do not close this handle on Mono (#648).
+			}
+			if (!ar.IsCompleted) {
+				throw new TimeoutException("Timed out waiting for the server to connect to the active data socket.");
+			}
+			EndAccept(ar);
+		}
+
 		/// <summary>
 		/// Accepts a connection from a listening socket
 		/// </summary>
@@ -1694,7 +1726,7 @@ namespace FluentFTP {
 			var connectEvent = (ManualResetEvent)args.UserToken;
 			try {
 				if (!connectEvent.WaitOne(timeout)) {
-					Close();
+					// The caller must abandon the pending transfer before disposing this listener.
 					throw new TimeoutException("Timed out waiting for the server to connect to the active data socket.");
 				}
 
@@ -1807,8 +1839,8 @@ namespace FluentFTP {
 					((IInternalFtpClient)Client).LogStatus(FtpTraceLevel.Verbose, "NoopDaemon disabled");
 				}
 			}
-			else {
-				Client.Status.NoopDaemonCmdMode = true;
+			else if (!IsDisposed && !Client.Status.NoopDaemonCmdMode) {
+				Client.PendingDataReply = true;
 			}
 
 			ConnectionState = FtpConnectionState.Disconnected;
@@ -1932,8 +1964,8 @@ namespace FluentFTP {
 					((IInternalFtpClient)Client).LogStatus(FtpTraceLevel.Verbose, "NoopDaemon disabled");
 				}
 			}
-			else {
-				Client.Status.NoopDaemonCmdMode = true;
+			else if (!IsDisposed && !Client.Status.NoopDaemonCmdMode) {
+				Client.PendingDataReply = true;
 			}
 
 			ConnectionState = FtpConnectionState.Disconnected;

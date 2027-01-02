@@ -173,11 +173,12 @@ namespace FluentFTP {
 				catch {
 				}
 
-				Status.NoopDaemonAnyNoops = 0;
 				bool reached100Percent = false;
 
 				// loop till entire file uploaded
 				while (localFileLen == 0 || localPosition < localFileLen) {
+					bool writing = false;
+					((FtpDataStream)upStream).DisposeOnError = false;
 					try {
 						// read a chunk of bytes from the file
 						int readBytes;
@@ -188,7 +189,9 @@ namespace FluentFTP {
 						while ((readBytes = fileData.Read(buffer, 0, buffer.Length)) > 0) {
 
 							// write chunk to the FTP stream
+							writing = true;
 							upStream.Write(buffer, 0, readBytes);
+							writing = false;
 
 							// move file pointers ahead
 							localPosition += readBytes;
@@ -221,7 +224,7 @@ namespace FluentFTP {
 						// zero return value (with no Exception) indicates EOS; so we should terminate the outer loop here
 						break;
 					}
-					catch (IOException ex) {
+					catch (IOException ex) when (writing) {
 
 						// resume if server disconnected midway, or throw if there is an exception doing that as well
 						if (!ResumeUpload(remotePath, ref upStream, remotePosition, ex)) {
@@ -238,17 +241,6 @@ namespace FluentFTP {
 							throw;
 						}
 
-					}
-					catch (TimeoutException) {
-						// fix: attempting to upload data after we reached the end of the stream
-						// often throws a timeout exception, so we silently absorb that here
-						if (localFileLen > 0 && localPosition >= localFileLen) {
-							break;
-						}
-						else {
-							sw.Stop();
-							throw;
-						}
 					}
 				}
 
@@ -290,16 +282,11 @@ namespace FluentFTP {
 				}
 				LogWithPrefix(FtpTraceLevel.Verbose, successText);
 
-				// disconnect FTP stream before exiting
-				((FtpDataStream)upStream).Dispose();
-
-				// listen for a success/failure reply or out of band data (like NOOP responses)
-				// GetReply(true) means: Exhaust any NOOP responses
-				FtpReply status = ((IInternalFtpClient)this).GetReplyInternal(LastCommandExecuted, Status.NoopDaemonAnyNoops > 0);
+				FtpReply status = GetTransferReply((FtpDataStream)upStream);
 
 				// Fix #353: if server sends 550 or 5xx the transfer was received but could not be confirmed by the server
 				// Fix #509: if server sends 450 or 4xx the transfer was aborted or failed midway
-				if (status.Code != null && !status.Success) {
+				if (!status.Success) {
 					return FtpStatus.Failed;
 				}
 
@@ -312,24 +299,10 @@ namespace FluentFTP {
 
 				return FtpStatus.Success;
 			}
-			catch (AuthenticationException) {
-				LogWithPrefix(FtpTraceLevel.Verbose, "Authentication error encountered uploading file");
-
-				FtpReply reply = ((IInternalFtpClient)this).GetReplyInternal(LastCommandExecuted, false, -1); // no exhaustNoop, but non-blocking
-				if (!reply.Success) {
-					throw new FtpCommandException(reply);
-				}
-				throw;
-			}
 			catch (Exception ex1) {
-				// close stream before throwing error
-				try {
-					if (upStream != null) {
-						((FtpDataStream)upStream).ConnectionState = FtpConnectionState.PendingDisconnect;
-						((FtpDataStream)upStream).Dispose();
-					}
-				}
-				catch (Exception) {
+				CloseFailedTransfer(upStream as FtpDataStream, throwOnFailure: ex1 is AuthenticationException);
+				if (ex1 is AuthenticationException) {
+					throw;
 				}
 
 				LogWithPrefix(FtpTraceLevel.Verbose, "Error encountered uploading file");
@@ -351,9 +324,10 @@ namespace FluentFTP {
 			try {
 				// if resume possible
 				if (ex.IsResumeAllowed()) {
-					// dispose the old bugged out stream
-					((FtpDataStream)upStream).ConnectionState = FtpConnectionState.PendingDisconnect;
-					upStream.Dispose();
+					// close the old stream and drain its pending reply before retrying
+					if (upStream is FtpDataStream data && !data.IsDisposed) {
+						GetTransferReply(data, allowMissing: true);
+					}
 					LogWithPrefix(FtpTraceLevel.Info, "Attempting upload resume at position " + remotePosition);
 
 					// create and return a new stream starting at the current remotePosition
