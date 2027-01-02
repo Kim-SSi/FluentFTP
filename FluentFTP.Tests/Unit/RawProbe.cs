@@ -19,6 +19,10 @@ namespace FluentFTP.Tests.Unit {
 		public bool RejectRestart { get; set; }
 		public int ResetAfter { get; set; }
 		public bool ChangeTypeDuringTransfer { get; set; }
+		public bool HoldOpenAfterCompletion { get; set; }
+		public FtpDataType DownloadType { get; set; } = FtpDataType.Binary;
+		public int AsciiSize { get; set; } = 4;
+		public string TransferReply { get; set; } = "226 Complete";
 		private readonly TaskCompletionSource m_saved = new(TaskCreationOptions.RunContinuationsAsynchronously);
 
 		private sealed class Sink : MemoryStream {
@@ -32,16 +36,18 @@ namespace FluentFTP.Tests.Unit {
 
 		public int? Size { get; set; }
 
-		public async Task<byte[]?> Run(bool asynchronous, long restart, long stop = 0) {
+		public async Task<byte[]?> Run(bool asynchronous, long restart, long stop = 0, bool highLevel = false) {
 			using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
 			var token = timeout.Token;
 			using var listener = Listen();
 			var port = Port(listener);
 			var server = Task.Run(() => Serve(listener, token), token);
 			using var client = CreateClient(asynchronous, port);
+			client.Config.DownloadDataType = DownloadType;
 			client.Config.DataConnectionType = FtpDataConnectionType.EPSV;
 			client.Config.DisconnectWithQuit = false;
 			client.Config.ReadTimeout = 3000;
+			if (HoldOpenAfterCompletion) client.Config.DataConnectionReadTimeout = 200;
 			if (ChangeTypeDuringTransfer) {
 				client.Config.Noop = true;
 				client.Config.NoopInterval = 1000;
@@ -56,11 +62,16 @@ namespace FluentFTP.Tests.Unit {
 					Assert.Equal("501", error.CompletionCode);
 					Assert.Equal("257", (await ac.Execute("PWD", token)).Code);
 				}
+				else if (highLevel) {
+					var bytes = await ac.DownloadBytes("/file", restart, token: token, stopPosition: stop);
+					if (bytes != null) await sink.WriteAsync(bytes, token);
+					ok = bytes != null;
+				}
 				else {
 					await using var data = await ac.OpenRead("/file", FtpDataType.Binary, restart, -1, token);
 					await data.CopyToAsync(sink, token); ok = true;
 				}
-				if (ok) Assert.Equal("226",(await ac.GetReply(token)).Code);
+				if (ok && !highLevel) Assert.Equal("226",(await ac.GetReply(token)).Code);
                 await ac.Disconnect(token);
 			}
 			else {
@@ -71,11 +82,15 @@ namespace FluentFTP.Tests.Unit {
 					Assert.Equal("501", error.CompletionCode);
 					Assert.Equal("257", sync.Execute("PWD").Code);
 				}
+				else if (highLevel) {
+					ok = sync.DownloadBytes(out byte[] bytes, "/file", restart, stopPosition: stop);
+					if (ok) sink.Write(bytes, 0, bytes.Length);
+				}
 				else {
 					using var data = sync.OpenRead("/file", FtpDataType.Binary, restart, -1);
 					data.CopyTo(sink); ok = true;
 				}
-				if (ok) Assert.Equal("226",sync.GetReply().Code);
+				if (ok && !highLevel) Assert.Equal("226",sync.GetReply().Code);
                 sync.Disconnect();
 			}
 			await server.WaitAsync(token);
@@ -119,7 +134,7 @@ namespace FluentFTP.Tests.Unit {
 							ascii = command == "TYPE A";
 							await writer.WriteLineAsync("200 OK");
 							break;
-						case "SIZE": await writer.WriteLineAsync(ascii ? "213 4" : Size.HasValue ? $"213 {Size}" : "550 No size"); break;
+						case "SIZE": await writer.WriteLineAsync(ascii ? $"213 {AsciiSize}" : Size.HasValue ? $"213 {Size}" : "550 No size"); break;
 						case "EPSV":
 							await writer.WriteLineAsync("229 Entering Extended Passive Mode (|||12345|)");
 							data = new NetworkStream(await listener.AcceptAsync(token), ownsSocket: true);
@@ -149,9 +164,13 @@ namespace FluentFTP.Tests.Unit {
 							}
 							else {
 								await data!.WriteAsync(Payload.AsMemory(offset), token);
+								if (HoldOpenAfterCompletion) {
+									await writer.WriteLineAsync(TransferReply);
+									await Task.Delay(800, token);
+								}
 							}
 							data.Dispose();
-							await writer.WriteLineAsync("226 Complete");
+							if (!HoldOpenAfterCompletion) await writer.WriteLineAsync(TransferReply);
 							break;
 						default: await writer.WriteLineAsync("200 OK"); break;
 					}

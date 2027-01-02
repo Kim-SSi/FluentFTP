@@ -11,6 +11,35 @@ using static FluentFTP.Tests.Unit.LoopbackTransfer;
 namespace FluentFTP.Tests.Unit {
 	public class TransferRecoveryTests {
 		[Theory]
+		[InlineData(false, 16, 4, FtpStatus.Failed)]
+		[InlineData(true, 16, 4, FtpStatus.Failed)]
+		[InlineData(false, 8, 12, FtpStatus.Success)]
+		[InlineData(true, 8, 12, FtpStatus.Success)]
+		public Task ResumeWithoutProgressValidatesLengthWithoutCappingReads(bool asynchronous, int size, int remaining, FtpStatus expected) {
+			int sizes = 0;
+			return RunTest(asynchronous, new TestOptions {
+				SizeResponse = size,
+				OnSize = () => sizes++,
+				Replies = "226 Complete",
+				OnDownloadData = (data, _, _, _, token) => data.WriteAsync(Payload, 4, remaining, token)
+			}, async (client, _, token) => {
+				var path = Path.GetTempFileName();
+				try {
+					File.WriteAllBytes(path, Payload[..4]);
+					var status = client is AsyncFtpClient ac
+						? await ac.DownloadFile(path, "/file", FtpLocalExists.Resume, token: token)
+						: ((FtpClient)client).DownloadFile(path, "/file", FtpLocalExists.Resume);
+					Assert.Equal(expected, status);
+					Assert.Equal(Payload[..(4 + remaining)], File.ReadAllBytes(path));
+					Assert.Equal(1, sizes);
+				}
+				finally {
+					File.Delete(path);
+				}
+			});
+		}
+
+		[Theory]
 		[InlineData(false, 0)]
 		[InlineData(true, 0)]
 		[InlineData(false, 4)]
@@ -81,6 +110,69 @@ namespace FluentFTP.Tests.Unit {
 				Assert.IsType<TimeoutException>(error.InnerException);
 				Assert.Equal("226", client.LastReply.Code);
 			});
+
+		[Theory]
+		[InlineData(false, 0, "226")]
+		[InlineData(true, 0, "226")]
+		[InlineData(false, 0, "250")]
+		[InlineData(true, 0, "250")]
+		[InlineData(false, 1, "226")]
+		[InlineData(true, 1, "226")]
+		[InlineData(false, 1, "250")]
+		[InlineData(true, 1, "250")]
+		public async Task ShortCompletedDownloadDoesNotAppendAReplay(bool asynchronous, int keepalives, string code) {
+			bool resumed = false;
+			await RunTest(asynchronous, new TestOptions {
+				SizeResponse = 2 * Payload.Length,
+				Keepalives = keepalives,
+				Replies = code + " Complete" + (keepalives == 0 ? "" : "\r\n200 OK"),
+				// Accept REST but send the same payload from byte zero on every RETR.
+				OnRest = (offset, writer) => {
+					resumed = true;
+					return writer.WriteLineAsync("350 Restarting");
+				}
+			}, async (client, progress, token) => {
+				Assert.Null(await DownloadBytes(client, token, progress));
+				Assert.Equal(code, client.LastReply.Code);
+			});
+			Assert.False(resumed);
+		}
+
+		[Theory]
+		[InlineData(false, 0, "250")]
+		[InlineData(true, 0, "250")]
+		[InlineData(false, 4, "226")]
+		[InlineData(true, 4, "226")]
+		public Task DataReadTimeoutNeverReturnsSuccess(bool asynchronous, int saved, string code) {
+			return RunTest(asynchronous, new TestOptions {
+				DataReadTimeoutMs = 500,
+				OnDownloadData = async (data, _, _, _, token) => {
+					if (saved > 0) await data.WriteAsync(Payload.AsMemory(0, saved), token);
+					await ExpectDataClose(data, token);
+				},
+				Replies = code + " Complete"
+			}, async (client, _, token) => {
+				using var sink = new MemoryStream();
+				if (client is AsyncFtpClient ac) {
+					var err = await Assert.ThrowsAsync<FtpException>(() => ac.DownloadStream(sink, "/file", token: token));
+					Assert.IsType<TimeoutException>(err.InnerException);
+				}
+				else {
+					Assert.False(((FtpClient)client).DownloadStream(sink, "/file"));
+				}
+				Assert.Equal(Payload[..saved], sink.ToArray());
+				Assert.Equal(code, client.LastReply.Code);
+			});
+		}
+
+		private static async Task ExpectDataClose(NetworkStream data, CancellationToken token) {
+			try {
+				Assert.Equal(0, await data.ReadAsync(new byte[1], token));
+			}
+			catch (IOException ex) when (ex.InnerException is SocketException { SocketErrorCode: SocketError.ConnectionReset }) {
+				// Cancelling a pending read on older runtimes can reset the data connection instead of sending EOF.
+			}
+		}
 
 		private static Task<bool> DownloadStream(BaseFtpClient client, Stream sink, CancellationToken token, UploadProgress? progress = null) =>
 			client is AsyncFtpClient ac
