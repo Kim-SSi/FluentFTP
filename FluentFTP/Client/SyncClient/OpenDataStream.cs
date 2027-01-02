@@ -72,6 +72,9 @@ namespace FluentFTP {
 				if (IsProxy()) {
 					var length = GetFileSize(LastStreamPath);
 					if (length >= 0 && restart >= length) {
+						if (m_proxyRestartRequired) {
+							throw new EndOfStreamException("Cannot resume a proxy download at or beyond the reported end of the file.");
+						}
 						return;
 					}
 				}

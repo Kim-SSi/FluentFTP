@@ -15,10 +15,11 @@ namespace FluentFTP.Tests.Unit {
 	internal sealed class LoopbackDownload {
 		public readonly byte[] Payload = Encoding.ASCII.GetBytes("0123456789abcdef");
 		public readonly List<string> Commands = new List<string>();
+		public long SavedBytes { get; private set; }
 		public bool RejectRestart { get; set; }
 		public int? Size { get; set; }
 
-		public async Task<byte[]?> Run(bool asynchronous, long restart) {
+		public async Task<byte[]?> Run(bool asynchronous, long restart, long stop = 0) {
 			using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
 			var token = timeout.Token;
 			using var listener = Listen();
@@ -38,7 +39,7 @@ namespace FluentFTP.Tests.Unit {
 					Assert.Equal("257", (await ac.Execute("PWD", token)).Code);
 				}
 				else {
-					ok = await ac.DownloadStream(sink, "/file", restart, token: token);
+					ok = await ac.DownloadStream(sink, "/file", restart, token: token, stopPosition: stop);
 				}
 				await ac.Disconnect(token);
 			}
@@ -51,11 +52,12 @@ namespace FluentFTP.Tests.Unit {
 					Assert.Equal("257", sync.Execute("PWD").Code);
 				}
 				else {
-					ok = sync.DownloadStream(sink, "/file", restart);
+					ok = sync.DownloadStream(sink, "/file", restart, stopPosition: stop);
 				}
 				sync.Disconnect();
 			}
 			await server.WaitAsync(token);
+			SavedBytes = sink.Length;
 			return ok ? sink.ToArray() : null;
 		}
 
