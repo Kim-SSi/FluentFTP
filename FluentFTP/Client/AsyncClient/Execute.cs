@@ -36,6 +36,15 @@ namespace FluentFTP {
 			await m_daemonSemaphore.WaitAsync(token);
 			m_daemonSemaphore.Release();
 
+			if (PendingDataReply) {
+				if (command == "QUIT") {
+					await AbandonTransferAsync(null);
+				}
+				else {
+					await GetTransferReplyAsync(null, token, allowMissing: true);
+				}
+			}
+
 			// Automatic reconnect because we lost the control channel?
 			if (!IsConnected ||
 				(Config.NoopTestConnectivity
@@ -125,6 +134,7 @@ namespace FluentFTP {
 
 				// get the reply
 				reply = await ((IInternalFtpClient)this).GetReplyInternal(token, command, false, 0, false, linesExpected);
+				BeginDataTransfer(reply);
 			}
 			finally {
 				m_daemonSemaphore.Release();

@@ -20,6 +20,10 @@ namespace FluentFTP {
 
 			bool connected = false;
 			if (IsConnected && IsAuthenticated) {
+				// During a transfer a probe could consume the data command's reply.
+				if (!Status.NoopDaemonCmdMode) {
+					return true;
+				}
 				try {
 					if (await Noop(true, token)) {
 						var rep = await ((IInternalFtpClient)this).GetReplyInternal(token, "NOOP (<-IsStillConnected/Noop)", false, timeout);
