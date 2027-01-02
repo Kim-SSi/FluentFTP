@@ -42,6 +42,7 @@ namespace FluentFTP.Tests.Unit {
 			public bool UseNoopAsyncSubclass { get; set; }
 			public bool SlowSetup { get; set; }
 			public bool ExpectReconnect { get; set; }
+			public bool FxpProgress { get; set; }
 			public bool StaleDataCheck { get; set; }
 			public int? ReadTimeoutMs { get; set; }
 			public int? DataConnectTimeoutMs { get; set; }
@@ -106,6 +107,11 @@ namespace FluentFTP.Tests.Unit {
 			if (client is AsyncFtpClient ac) await ac.Connect(token);
 			else ((FtpClient)client).Connect();
 
+			// Start the progress listener only once the primary session owns its socket.
+			if (options.FxpProgress) {
+				server = Task.WhenAll(server, Serve(listener, ready, options, session: 3, token));
+			}
+
 			await action(client, progress, token);
 
 			// Every test verifies the next control command receives its own 257 reply.
@@ -138,6 +144,7 @@ namespace FluentFTP.Tests.Unit {
 			using var passive = Listen();
 			await writer.WriteLineAsync("220 Ready");
 			int activePort = 0;
+			bool fxp = false;
 			bool ascii = false;
 
 			async Task<Socket> OpenData() {
@@ -184,6 +191,14 @@ namespace FluentFTP.Tests.Unit {
 						activePort = int.Parse(command.Split('|')[3]);
 						await writer.WriteLineAsync("200 EPRT OK");
 						break;
+					case "PASV":
+						fxp = true;
+						await writer.WriteLineAsync("227 Entering Passive Mode (127,0,0,1,4,1)");
+						break;
+					case "PORT":
+						fxp = true;
+						await writer.WriteLineAsync("200 PORT OK");
+						break;
 					case "EPSV":
 						await writer.WriteLineAsync($"229 Entering Extended Passive Mode (|||{Port(passive)}|)");
 						break;
@@ -192,6 +207,10 @@ namespace FluentFTP.Tests.Unit {
 					case "STOR":
 					case "RETR":
 						await writer.WriteLineAsync("150 Opening data connection");
+						if (fxp) {
+							if (options.OnAfterData != null) await options.OnAfterData(writer, reader, token);
+							break;
+						}
 						if (options.NeverConnectActive) {
 							while (await ReadCommand() is string pending) {
 								Assert.Equal(options.KeepaliveCommand, pending);

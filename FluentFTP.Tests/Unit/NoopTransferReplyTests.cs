@@ -735,6 +735,67 @@ namespace FluentFTP.Tests.Unit {
 					Assert.True(client.IsConnected);
 				});
 
+			private sealed class ThrowingProgress : IProgress<FtpProgress> {
+				public void Report(FtpProgress value) => throw new InvalidOperationException("Progress failed");
+			}
+
+			[Fact]
+			public Task FxpProgressFailureCancelsBothReplyReaders() {
+				// Neither server will complete. Cleanup must interrupt both pending reads.
+				var source = new TestOptions { SizeResponse = Payload.Length, ExpectReconnect = true };
+				var target = new TestOptions { SizeResponse = 1, ExpectReconnect = true, FxpProgress = true };
+				return RunTest(true, source, (fromClient, _, token) =>
+					RunTest(true, target, async (toClient, _, _) => {
+						var transfer = ((AsyncFtpClient)fromClient).TransferFile("/file", (AsyncFtpClient)toClient, "/copy",
+							existsMode: FtpRemoteExists.NoCheck, progress: new ThrowingProgress(), token: token);
+						var error = await Assert.ThrowsAsync<InvalidOperationException>(() => transfer.WaitAsync(TimeSpan.FromSeconds(5)));
+						Assert.Equal("Progress failed", error.Message);
+						Assert.False(fromClient.IsConnected);
+						Assert.False(toClient.IsConnected);
+					}));
+			}
+
+			[Theory]
+			[InlineData(false, "426 Aborted", "226 Done")]
+			[InlineData(true, "426 Aborted", "226 Done")]
+			[InlineData(false, "226 Done", "226 Done")]
+			[InlineData(false, "226 Done", "426 Aborted")]
+			[InlineData(true, "226 Done", "226 Done")]
+			[InlineData(true, "226 Done", "426 Aborted")]
+			public Task FxpChecksBothCompletions(bool asynchronous, string sourceReply, string destinationReply) {
+				// Sync FXP waits on the source first, so its target daemon can queue NOOP.
+				var ready = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+				var source = new TestOptions {
+					SizeResponse = Payload.Length,
+					OnAfterData = async (writer, _, token) => {
+						await ready.Task.WaitAsync(token);
+						await writer.WriteLineAsync(sourceReply);
+					}
+				};
+				var target = new TestOptions {
+					SizeResponse = 0,
+					Keepalives = asynchronous ? 0 : 1,
+					OnAfterData = async (writer, reader, token) => {
+						if (!asynchronous) {
+							Assert.Equal("NOOP", await reader.ReadLineAsync().WaitAsync(token));
+							await writer.WriteLineAsync("200 OK");
+						}
+						await writer.WriteLineAsync(destinationReply);
+						ready.SetResult(true);
+					}
+				};
+				return RunTest(asynchronous, source, (fromClient, _, token) =>
+					RunTest(asynchronous, target, async (toClient, _, _) => {
+						var result = fromClient is AsyncFtpClient ac
+							? await ac.TransferFile("/file", (AsyncFtpClient)toClient, "/copy", existsMode: FtpRemoteExists.NoCheck, token: token)
+							: ((FtpClient)fromClient).TransferFile("/file", (FtpClient)toClient, "/copy", existsMode: FtpRemoteExists.NoCheck);
+						bool success = sourceReply.StartsWith("226") && destinationReply.StartsWith("226");
+						Assert.Equal(success ? FtpStatus.Success : FtpStatus.Failed, result);
+						Assert.Equal(sourceReply[..3], fromClient.LastReply.Code);
+						Assert.Equal(destinationReply[..3], toClient.LastReply.Code);
+					}));
+			}
+
 			[Theory]
 			[InlineData(false, true, 1)]
 			[InlineData(true, true, 1)]
