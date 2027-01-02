@@ -4,6 +4,18 @@ using Xunit;
 namespace FluentFTP.Tests.Unit {
 	public class ProxyRestartTests {
 		[Theory]
+		[InlineData(false, false)]
+		[InlineData(true, false)]
+		[InlineData(false, true)]
+		[InlineData(true, true)]
+		public async Task EstimatedSizeCannotSuppressProxyRestart(bool asynchronous, bool progress) {
+			var server = new LoopbackDownload { Size = 4, EstimatedSize = true };
+			var result = await server.Run(asynchronous, restart: 4, stop: 10, progress: progress);
+			Assert.Contains("REST 4", server.Commands);
+			Assert.Equal(server.Payload[4..10], result);
+		}
+
+		[Theory]
 		[InlineData(false, 16)]
 		[InlineData(true, 16)]
 		[InlineData(false, 17)]

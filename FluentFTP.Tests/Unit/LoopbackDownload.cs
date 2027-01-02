@@ -17,9 +17,14 @@ namespace FluentFTP.Tests.Unit {
 		public readonly List<string> Commands = new List<string>();
 		public long SavedBytes { get; private set; }
 		public bool RejectRestart { get; set; }
+		public bool EstimatedSize { get; set; }
+
+		private sealed class EstimatedSizeServer : FluentFTP.Servers.FtpBaseServer {
+			public override bool AlwaysReadToEnd(string remotePath) => true;
+		}
 		public int? Size { get; set; }
 
-		public async Task<byte[]?> Run(bool asynchronous, long restart, long stop = 0) {
+		public async Task<byte[]?> Run(bool asynchronous, long restart, long stop = 0, bool progress = false) {
 			using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
 			var token = timeout.Token;
 			using var listener = Listen();
@@ -33,26 +38,28 @@ namespace FluentFTP.Tests.Unit {
 			bool ok = false;
 			if (client is AsyncFtpClient ac) {
 				await ac.Connect(token);
+				if (EstimatedSize) client.ServerHandler = new EstimatedSizeServer();
 				if (RejectRestart) {
 					var error = await Assert.ThrowsAsync<FtpCommandException>(() => ac.OpenRead("/file", FtpDataType.Binary, restart, -1, token));
 					Assert.Equal("501", error.CompletionCode);
 					Assert.Equal("257", (await ac.Execute("PWD", token)).Code);
 				}
 				else {
-					ok = await ac.DownloadStream(sink, "/file", restart, token: token, stopPosition: stop);
+					ok = await ac.DownloadStream(sink, "/file", restart, progress ? new Progress<FtpProgress>() : null, token, stop);
 				}
 				await ac.Disconnect(token);
 			}
 			else {
 				var sync = (FtpClient)client;
 				sync.Connect();
+				if (EstimatedSize) client.ServerHandler = new EstimatedSizeServer();
 				if (RejectRestart) {
 					var error = Assert.Throws<FtpCommandException>(() => sync.OpenRead("/file", FtpDataType.Binary, restart, -1));
 					Assert.Equal("501", error.CompletionCode);
 					Assert.Equal("257", sync.Execute("PWD").Code);
 				}
 				else {
-					ok = sync.DownloadStream(sink, "/file", restart, stopPosition: stop);
+					ok = sync.DownloadStream(sink, "/file", restart, progress ? _ => { } : null, stop);
 				}
 				sync.Disconnect();
 			}

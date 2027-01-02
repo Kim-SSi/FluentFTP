@@ -43,10 +43,11 @@ namespace FluentFTP {
 			}
 
 			try {
-				// get file size if progress requested
+				// Estimated lengths cannot cap a requested range.
+				bool alwaysReadToEnd = ServerHandler?.AlwaysReadToEnd(remotePath) == true;
 				long fileLen = 0;
 
-				if (progress != null) {
+				if (progress != null && !alwaysReadToEnd) {
 					fileLen = knownFileSize > 0 ? knownFileSize : GetFileSize(remotePath);
 				}
 
@@ -75,7 +76,7 @@ namespace FluentFTP {
 				// we read until EOF instead of reading a specific number of bytes
 				var readToEnd = (fileLen <= 0) ||
 								(Config.DownloadDataType == FtpDataType.ASCII && stopPosition == 0) ||
-								(ServerHandler != null && ServerHandler.AlwaysReadToEnd(remotePath));
+								alwaysReadToEnd;
 
 				const int rateControlResolution = 100;
 				var rateLimitBytes = Config.DownloadRateLimit != 0 ? (long)Config.DownloadRateLimit * 1024 : 0;

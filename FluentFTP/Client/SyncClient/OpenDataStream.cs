@@ -68,8 +68,8 @@ namespace FluentFTP {
 
 		private void RestartDataStream(FtpDataStream stream, long restart) {
 			try {
-				// #887: suppress a proxy restart at a known EOF. Unknown SIZE still needs REST.
-				if (IsProxy()) {
+				// #887: keep raw EOF handling, but an estimate cannot bound a download.
+				if (IsProxy() && !(m_proxyRestartRequired && ServerHandler?.AlwaysReadToEnd(LastStreamPath) == true)) {
 					var type = Status.CurrentDataType;
 					var length = type == FtpDataType.ASCII && Status.FileSizeASCIINotSupported
 						? -1 : GetFileSize(LastStreamPath);
