@@ -49,6 +49,7 @@ namespace FluentFTP.Tests.Unit {
 			public int? DataReadTimeoutMs { get; set; }
 			public bool AdvertiseSize { get; set; }
 			public int? SizeResponse { get; set; }
+			public string MissingSizeResponse { get; set; } = "550 No size";
 			public string? AsciiSizeResponse { get; set; }
 			public byte[]? ExpectedUpload { get; set; }
 			public bool KeepaliveBeforeActiveConnect { get; set; }
@@ -63,6 +64,7 @@ namespace FluentFTP.Tests.Unit {
 			public bool IdleKeepalives { get; set; }
 			public (string Command, bool Ascii) Transfer { get; set; }
 			public Func<long, StreamWriter, Task>? OnRest { get; set; }
+			public Func<string, NetworkStream, Socket, CancellationToken, Task>? OnUploadData { get; set; }
 			public Func<NetworkStream, Socket, StreamReader, StreamWriter, CancellationToken, Task>? OnDownloadData { get; set; }
 			public Func<StreamWriter, StreamReader, CancellationToken, Task>? OnAfterData { get; set; }
 			public Func<StreamWriter, CancellationToken, Task>? OnNoop { get; set; }
@@ -192,7 +194,7 @@ namespace FluentFTP.Tests.Unit {
 						}
 						options.OnSize?.Invoke();
 						await writer.WriteLineAsync(ascii && options.AsciiSizeResponse != null ? options.AsciiSizeResponse :
-							options.SizeResponse.HasValue ? $"213 {options.SizeResponse.Value}" : "550 No size");
+							options.SizeResponse.HasValue ? $"213 {options.SizeResponse.Value}" : options.MissingSizeResponse);
 						break;
 					case "REST":
 						if (options.OnRest != null) await options.OnRest(long.Parse(command.Split(' ')[1]), writer);
@@ -247,7 +249,11 @@ namespace FluentFTP.Tests.Unit {
 								Assert.Null(await ReadCommand());
 								return;
 							}
-							if (options.OnDownloadData != null) {
+							bool upload = verb is "STOR" or "APPE";
+							if (upload && options.OnUploadData != null) {
+								await options.OnUploadData(command, data, socket, token);
+							}
+							else if (options.OnDownloadData != null) {
 								await options.OnDownloadData(data, socket, reader, writer, token);
 								ready.Set();
 							}
