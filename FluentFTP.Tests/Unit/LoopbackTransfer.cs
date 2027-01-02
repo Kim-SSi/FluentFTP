@@ -57,6 +57,9 @@ namespace FluentFTP.Tests.Unit {
 			public bool CloseOnlyFirstTransfer { get; set; }
 			public bool CloseOnNoop { get; set; }
 			public Action? OnSize { get; set; }
+			public Func<string, CancellationToken, Task<string>>? OnType { get; set; }
+			public bool IdleKeepalives { get; set; }
+			public (string Command, bool Ascii) Transfer { get; set; }
 			public Func<long, StreamWriter, Task>? OnRest { get; set; }
 			public Func<NetworkStream, Socket, StreamReader, StreamWriter, CancellationToken, Task>? OnDownloadData { get; set; }
 			public Func<StreamWriter, StreamReader, CancellationToken, Task>? OnAfterData { get; set; }
@@ -83,7 +86,7 @@ namespace FluentFTP.Tests.Unit {
 			using BaseFtpClient client = CreateClient(asynchronous, options, Port(listener));
 
 			client.Config.DataConnectionType = options.Active ? FtpDataConnectionType.EPRT : FtpDataConnectionType.EPSV;
-			client.Config.Noop = options.Keepalives != 0;
+			client.Config.Noop = options.IdleKeepalives || options.Keepalives != 0;
 			client.Config.NoopInterval = 1000;
 			client.Config.NoopActiveCommands = new List<string> { options.KeepaliveCommand };
 			client.Config.NoopInactiveCommands = new List<string> { "PWD" };
@@ -166,7 +169,8 @@ namespace FluentFTP.Tests.Unit {
 			}
 
 			while (await ReadCommand() is string command) {
-				switch (command.Split(' ')[0]) {
+				var verb = command.Split(' ')[0];
+				switch (verb) {
 					case "USER": await writer.WriteLineAsync("331 Password"); break;
 					case "PASS": await writer.WriteLineAsync("230 Logged in"); break;
 					case "SYST": await writer.WriteLineAsync("215 UNIX Type: L8"); break;
@@ -176,7 +180,7 @@ namespace FluentFTP.Tests.Unit {
 						break;
 					case "TYPE":
 						ascii = command == "TYPE A";
-						await writer.WriteLineAsync("200 OK");
+						await writer.WriteLineAsync(options.OnType == null ? "200 OK" : await options.OnType(command, token));
 						break;
 					case "SIZE":
 						options.OnSize?.Invoke();
@@ -203,9 +207,11 @@ namespace FluentFTP.Tests.Unit {
 						await writer.WriteLineAsync($"229 Entering Extended Passive Mode (|||{Port(passive)}|)");
 						break;
 					case "LIST":
+					case "APPE":
 					case "NLST":
 					case "STOR":
 					case "RETR":
+						options.Transfer = (verb, ascii);
 						await writer.WriteLineAsync("150 Opening data connection");
 						if (fxp) {
 							if (options.OnAfterData != null) await options.OnAfterData(writer, reader, token);
@@ -243,10 +249,14 @@ namespace FluentFTP.Tests.Unit {
 									Assert.Equal(options.KeepaliveCommand, await reader.ReadLineAsync().WaitAsync(token));
 								}
 								ready.Set();
-								if (command.StartsWith("STOR", StringComparison.Ordinal)) {
+								if (verb is "STOR" or "APPE") {
 									using var received = new MemoryStream();
 									await data.CopyToAsync(received, token);
 									Assert.Equal(options.ExpectedUpload ?? Payload, received.ToArray());
+								}
+								else if (verb is "LIST" or "NLST") {
+									var entry = verb == "LIST" ? "-rw-r--r-- 1 user user 16 Jan 10 2026 file" : "file";
+									await data.WriteAsync(Encoding.ASCII.GetBytes(entry + "\r\n"), token);
 								}
 								else {
 									await data.WriteAsync(Payload, token);

@@ -909,6 +909,111 @@ namespace FluentFTP.Tests.Unit {
 			}
 
 			[Theory]
+			[InlineData(false, "RETR")]
+			[InlineData(true, "RETR")]
+			[InlineData(false, "STOR")]
+			[InlineData(true, "STOR")]
+			[InlineData(false, "APPE")]
+			[InlineData(true, "APPE")]
+			[InlineData(false, "LIST")]
+			[InlineData(true, "LIST")]
+			[InlineData(false, "NLST")]
+			[InlineData(true, "NLST")]
+			[InlineData(false, "FXP")]
+			[InlineData(true, "FXP")]
+			public Task InFlightIdleTypeCannotChangeTransfer(bool asynchronous, string command) {
+				var idleStarted = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+				var options = new TestOptions {
+					SizeResponse = command == "FXP" ? 0 : null,
+					IdleKeepalives = true,
+					Replies = "226 Complete",
+					OnType = async (type, token) => {
+						if (type == "TYPE A") {
+							// Start while the client still has binary mode cached.
+							idleStarted.TrySetResult(true);
+							await Task.Delay(650, token);
+						}
+						return "200 OK";
+					}
+				};
+				return RunTest(asynchronous, options, async (client, progress, token) => {
+					if (client is AsyncFtpClient ac) await ac.Execute("TYPE I", token);
+					else ((FtpClient)client).Execute("TYPE I");
+					client.Config.NoopInactiveCommands = new List<string> { "TYPE A" };
+					await idleStarted.Task.WaitAsync(token);
+
+					if (command == "FXP") {
+						var source = new TestOptions { SizeResponse = Payload.Length };
+						source.OnAfterData = options.OnAfterData = (writer, _, _) => writer.WriteLineAsync("226 Complete");
+						await RunTest(asynchronous, source, async (from, _, _) => {
+							var result = from is AsyncFtpClient sender
+								? await sender.TransferFile("/file", (AsyncFtpClient)client, "/copy", existsMode: FtpRemoteExists.NoCheck, token: token)
+								: ((FtpClient)from).TransferFile("/file", (FtpClient)client, "/copy", existsMode: FtpRemoteExists.NoCheck);
+							Assert.Equal(FtpStatus.Success, result);
+						});
+						Assert.Equal(("RETR", false), source.Transfer);
+						Assert.Equal(("STOR", false), options.Transfer);
+						return;
+					}
+					if (command == "STOR") {
+						var status = client is AsyncFtpClient uploader
+							? await uploader.UploadBytes(Payload, "/file", FtpRemoteExists.NoCheck, progress: progress, token: token)
+							: ((FtpClient)client).UploadBytes(Payload, "/file", FtpRemoteExists.NoCheck, progress: progress.Report);
+						Assert.Equal(FtpStatus.Success, status);
+					}
+					else if (command == "LIST") {
+						var items = client is AsyncFtpClient listing
+							? await listing.GetListing("/", FtpListOption.ForceList, token)
+							: ((FtpClient)client).GetListing("/", FtpListOption.ForceList);
+						Assert.Equal("file", Assert.Single(items).Name);
+					}
+					else if (command == "NLST") {
+						var names = client is AsyncFtpClient namesClient
+							? await namesClient.GetNameListing("/", token)
+							: ((FtpClient)client).GetNameListing("/");
+						Assert.Equal("file", Assert.Single(names));
+					}
+					else {
+						if (command == "APPE") {
+							using var stream = client is AsyncFtpClient appender
+								? await appender.OpenAppend("/file", checkIfFileExists: false, token: token)
+								: ((FtpClient)client).OpenAppend("/file", checkIfFileExists: false);
+							await stream.WriteAsync(Payload, token);
+						}
+						else {
+							using var stream = client is AsyncFtpClient reader
+								? await reader.OpenRead("/file", checkIfFileExists: false, token: token)
+								: ((FtpClient)client).OpenRead("/file", checkIfFileExists: false);
+							using var sink = new MemoryStream();
+							await stream.CopyToAsync(sink, token);
+							Assert.Equal(Payload, sink.ToArray());
+						}
+						var reply = client is AsyncFtpClient asyncClient ? await asyncClient.GetReply(token) : ((FtpClient)client).GetReply();
+						Assert.Equal("226", reply.Code);
+					}
+					Assert.Equal((command, false), options.Transfer);
+				});
+			}
+
+			[Theory]
+			[InlineData(false)]
+			[InlineData(true)]
+			public Task RejectedListingTypeIsNotAnEmptyListing(bool asynchronous) =>
+				RunTest(asynchronous, new TestOptions {
+					OnType = (type, _) => Task.FromResult(type == "TYPE A" ? "550 Type rejected" : "200 OK")
+				}, async (client, _, token) => {
+					client.Config.ListingDataType = FtpDataType.ASCII;
+					if (client is AsyncFtpClient ac) {
+						await Assert.ThrowsAsync<FtpCommandException>(() => ac.GetListing("/", FtpListOption.ForceList, token));
+						await Assert.ThrowsAsync<FtpCommandException>(() => ac.GetNameListing("/", token));
+					}
+					else {
+						Assert.Throws<FtpCommandException>(() => ((FtpClient)client).GetListing("/", FtpListOption.ForceList));
+						Assert.Throws<FtpCommandException>(() => ((FtpClient)client).GetNameListing("/"));
+					}
+				});
+
+			[Theory]
 			[InlineData(false, true, 1)]
 			[InlineData(true, true, 1)]
 			[InlineData(false, false, 0)]

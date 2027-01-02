@@ -39,7 +39,7 @@ namespace FluentFTP {
 
 			path = GetAbsolutePath(path);
 
-			// always get the file listing in binary to avoid character translation issues with ASCII.
+			using var setup = BeginDataStreamSetup();
 			SetDataType(Config.ListingDataType);
 
 			// read in raw listing

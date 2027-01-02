@@ -85,6 +85,9 @@ namespace FluentFTP {
 			bool fileExists = false;
 			long fileSize = 0;
 
+			// Keep idle TYPE commands off both connections until their transfer commands start.
+			using var sourceSetup = await BeginDataStreamSetupAsync(token);
+			using var targetSetup = await remoteClient.BeginDataStreamSetupAsync(token);
 			var ftpFxpSession = await OpenPassiveFXPConnectionAsync(remoteClient, progress != null, token);
 
 			if (ftpFxpSession != null) {

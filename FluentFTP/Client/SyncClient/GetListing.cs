@@ -196,7 +196,7 @@ namespace FluentFTP {
 			var isUseStat = options.HasFlag(FtpListOption.UseStat);
 			bool readCompleted = false;
 
-			// Get the file listing in the desired format
+			using var setup = isUseStat ? (DataStreamSetup?)null : BeginDataStreamSetup();
 			SetDataType(Config.ListingDataType);
 
 			try {

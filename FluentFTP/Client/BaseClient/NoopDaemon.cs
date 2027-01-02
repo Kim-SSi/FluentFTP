@@ -1,5 +1,6 @@
 ﻿using System;
 using System.Threading;
+using System.Threading.Tasks;
 
 namespace FluentFTP.Client.BaseClient {
 
@@ -12,6 +13,37 @@ namespace FluentFTP.Client.BaseClient {
 
 		// Idle commands such as TYPE A can undo the selected transfer type during a slow data connection.
 		internal volatile bool OpeningDataStream;
+
+		// Finish an in-flight idle TYPE before checking the cache. Block new idle
+		// commands through setup, but release the semaphore for FTP commands.
+		internal DataStreamSetup BeginDataStreamSetup() {
+			m_daemonSemaphore.Wait();
+			var setup = new DataStreamSetup(this);
+			m_daemonSemaphore.Release();
+			return setup;
+		}
+
+		internal async Task<DataStreamSetup> BeginDataStreamSetupAsync(CancellationToken token) {
+			await m_daemonSemaphore.WaitAsync(token);
+			var setup = new DataStreamSetup(this);
+			m_daemonSemaphore.Release();
+			return setup;
+		}
+
+		internal readonly struct DataStreamSetup : IDisposable {
+			private readonly BaseFtpClient m_client;
+			private readonly bool m_wasOpening;
+
+			internal DataStreamSetup(BaseFtpClient client) {
+				m_client = client;
+				m_wasOpening = client.OpeningDataStream;
+				client.OpeningDataStream = true;
+			}
+
+			public void Dispose() {
+				m_client.OpeningDataStream = m_wasOpening;
+			}
+		}
 
 		// After 125/150 the final reply belongs to the data command, even
 		// while the server is still connecting to an active listener.

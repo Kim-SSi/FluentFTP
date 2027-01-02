@@ -32,7 +32,7 @@ namespace FluentFTP {
 
 			path = await GetAbsolutePathAsync(path, token);
 
-			// always get the file listing in binary to avoid character translation issues with ASCII.
+			using var setup = await BeginDataStreamSetupAsync(token);
 			await SetDataTypeNoLockAsync(Config.ListingDataType, token);
 
 			// read in raw listing
