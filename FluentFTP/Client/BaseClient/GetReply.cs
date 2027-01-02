@@ -469,7 +469,7 @@ namespace FluentFTP.Client.BaseClient {
 			catch (Exception ex) {
 				LogWithPrefix(FtpTraceLevel.Verbose, "GetReply(...) failure: " + ex.Message);
 				if (m_stream != null) {
-					await m_stream.CloseAsync(token);
+					await m_stream.CloseAsync();
 					m_stream = null;
 				}
 				throw;
