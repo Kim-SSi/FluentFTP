@@ -96,6 +96,7 @@ namespace FluentFTP {
 				var sw = new Stopwatch();
 
 				var earlySuccess = false;
+				bool reading = true;
 
 				// Fix #554: ability to download zero-byte files
 				if (Config.DownloadZeroByteFiles && outStream == null && localPath != null) {
@@ -115,6 +116,7 @@ namespace FluentFTP {
 						sw.Start();
 						while (bytesToReadInBuffer > 0 && (readBytes = await downStream.ReadAsync(buffer, 0, bytesToReadInBuffer, token)) > 0 && (offset < fileLen || readToEnd)) {
 
+							reading = false;
 							// Fix #552: only create outstream when first bytes downloaded
 							if (outStream == null && localPath != null) {
 								outStream = FtpFileStream.GetFileWriteStream(this, localPath, true, 0, knownFileSize, isAppend, restartPosition);
@@ -146,6 +148,7 @@ namespace FluentFTP {
 									sw.Restart();
 								}
 							}
+							reading = true;
 						}
 
 						// if we reach here means EOF encountered
@@ -160,6 +163,10 @@ namespace FluentFTP {
 						LogWithPrefix(FtpTraceLevel.Verbose, "IOException in DownloadFileInternal", ex);
 
 						FtpReply exStatus = await GetTransferReplyAsync((FtpDataStream)downStream, token, LastCommandExecuted + ", after IOException");
+						// A server completion cannot confirm a failed local write.
+						if (!reading) {
+							throw;
+						}
 						if (exStatus.Code == "226") {
 							earlySuccess = true;
 							sw.Stop();
@@ -177,6 +184,10 @@ namespace FluentFTP {
 						}
 					}
 					catch (TimeoutException) {
+						if (!reading) {
+							await GetTransferReplyAsync((FtpDataStream)downStream, token, allowMissing: true);
+							throw;
+						}
 						// fix: attempting to download data after we reached the end of the stream
 						// often throws a timeout exception, so we silently absorb that here
 						if (offset >= fileLen && !readToEnd) {

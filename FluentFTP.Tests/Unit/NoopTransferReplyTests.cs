@@ -189,6 +189,28 @@ namespace FluentFTP.Tests.Unit {
 		}
 
 		public class DownloadRecovery {
+			private sealed class FullDisk : MemoryStream {
+				public override void Write(byte[] buffer, int offset, int count) => throw new IOException("Disk full");
+				public override Task WriteAsync(byte[] buffer, int offset, int count, CancellationToken token) => throw new IOException("Disk full");
+			}
+
+			[Theory]
+			[InlineData(false)]
+			[InlineData(true)]
+			public Task ServerCompletionCannotMaskLocalWriteFailure(bool asynchronous) =>
+				RunTest(asynchronous, new TestOptions {
+					Keepalives = 1,
+					Replies = "226 Complete\r\n200 OK"
+				}, async (client, _, token) => {
+					using var output = new FullDisk();
+					bool success = client is AsyncFtpClient ac
+						? await ac.DownloadStream(output, "/file", token: token)
+						: ((FtpClient)client).DownloadStream(output, "/file");
+					Assert.False(success);
+					Assert.Equal(0, output.Length);
+					Assert.Equal("226", client.LastReply.Code);
+				});
+
 			[Theory]
 			[InlineData(false)]
 			[InlineData(true)]

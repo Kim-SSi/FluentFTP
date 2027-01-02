@@ -177,6 +177,7 @@ namespace FluentFTP {
 
 				// loop till entire file uploaded
 				while (localFileLen == 0 || localPosition < localFileLen) {
+					bool writing = false;
 					((FtpDataStream)upStream).DisposeOnError = false;
 					try {
 						// read a chunk of bytes from the file
@@ -188,7 +189,9 @@ namespace FluentFTP {
 						while ((readBytes = fileData.Read(buffer, 0, buffer.Length)) > 0) {
 
 							// write chunk to the FTP stream
+							writing = true;
 							upStream.Write(buffer, 0, readBytes);
+							writing = false;
 
 							// move file pointers ahead
 							localPosition += readBytes;
@@ -221,7 +224,7 @@ namespace FluentFTP {
 						// zero return value (with no Exception) indicates EOS; so we should terminate the outer loop here
 						break;
 					}
-					catch (IOException ex) {
+					catch (IOException ex) when (writing) {
 
 						// resume if server disconnected midway, or throw if there is an exception doing that as well
 						if (!ResumeUpload(remotePath, ref upStream, remotePosition, ex)) {
@@ -238,17 +241,6 @@ namespace FluentFTP {
 							throw;
 						}
 
-					}
-					catch (TimeoutException) {
-						// fix: attempting to upload data after we reached the end of the stream
-						// often throws a timeout exception, so we silently absorb that here
-						if (localFileLen > 0 && localPosition >= localFileLen) {
-							break;
-						}
-						else {
-							sw.Stop();
-							throw;
-						}
 					}
 				}
 
