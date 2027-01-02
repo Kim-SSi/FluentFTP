@@ -35,14 +35,14 @@ namespace FluentFTP.Proxy.AsyncProxy {
 		/// <inheritdoc />
 		protected override async Task ConnectAsync(FtpSocketStream stream, CancellationToken cancellationToken) {
 			await base.ConnectAsync(stream, cancellationToken);
-			var proxy = new Socks4aProxy(Host, Port, stream);
+			var proxy = new Socks4Proxy(Host, Port, stream, useHostName: true);
 			await proxy.ConnectAsync(cancellationToken);
 		}
 
 		/// <inheritdoc />
 		protected override async Task ConnectAsync(FtpSocketStream stream, string host, int port, FtpIpVersion ipVersions, CancellationToken cancellationToken) {
 			await base.ConnectAsync(stream, cancellationToken);
-			var proxy = new Socks4aProxy(Host, Port, stream);
+			var proxy = new Socks4Proxy(Host, Port, stream, useHostName: true);
 			await proxy.ConnectAsync(cancellationToken);
 		}
 	}

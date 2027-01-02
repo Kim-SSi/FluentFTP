@@ -38,7 +38,7 @@ namespace FluentFTP.Proxy.SyncProxy {
 		/// <param name="stream"></param>
 		protected override void Connect(FtpSocketStream stream) {
 			base.Connect(stream);
-			var proxy = new Socks4aProxy(Host, Port, stream);
+			var proxy = new Socks4Proxy(Host, Port, stream, useHostName: true);
 			proxy.Connect();
 		}
 
@@ -51,7 +51,7 @@ namespace FluentFTP.Proxy.SyncProxy {
 		/// <param name="ipVersions"></param>
 		protected override void Connect(FtpSocketStream stream, string host, int port, FtpIpVersion ipVersions) {
 			base.Connect(stream);
-			var proxy = new Socks4aProxy(Host, port, stream);
+			var proxy = new Socks4Proxy(Host, port, stream, useHostName: true);
 			proxy.Connect();
 		}
 
