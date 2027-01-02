@@ -20,7 +20,7 @@ namespace FluentFTP {
 		/// <param name="token"></param>
 		/// <returns>true if NOOP command was sent</returns>
 		protected async Task<bool> Noop(bool ignoreNoopInterval = false, CancellationToken token = default(CancellationToken)) {
-			if (ignoreNoopInterval || (Config.NoopInterval > 0 && DateTime.UtcNow.Subtract(LastCommandTimestamp).TotalMilliseconds > Config.NoopInterval)) {
+			if (ignoreNoopInterval || NoopIntervalElapsed) {
 
 				await m_daemonSemaphore.WaitAsync(token);
 				try {
@@ -29,6 +29,9 @@ namespace FluentFTP {
 
 						await m_stream.WriteLineAsync(m_textEncoding, "NOOP", token);
 						LastCommandTimestamp = DateTime.UtcNow;
+						if (!Status.NoopDaemonCmdMode) {
+							Status.NoopDaemonAnyNoops++;
+						}
 
 						return true;
 					}

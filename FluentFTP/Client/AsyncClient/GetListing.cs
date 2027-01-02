@@ -318,6 +318,7 @@ namespace FluentFTP {
 		protected async Task<List<string>> GetListingInternal(string listcmd, FtpListOption options, bool retry, CancellationToken token) {
 			var rawlisting = new List<string>();
 			var isUseStat = options.HasFlag(FtpListOption.UseStat);
+			bool readCompleted = false;
 
 			// Get the file listing in the desired format
 			await SetDataTypeNoLockAsync(Config.ListingDataType, token);
@@ -378,6 +379,7 @@ namespace FluentFTP {
 									}
 								}
 
+								readCompleted = true;
 								Log(FtpTraceLevel.Verbose, "-----------------------------------------");
 							}
 							finally {
@@ -385,7 +387,7 @@ namespace FluentFTP {
 							}
 						}
 					}
-					catch (AuthenticationException) {
+					catch (AuthenticationException) when (IsConnected && !Status.NoopDaemonCmdMode) {
 						FtpReply reply = await ((IInternalFtpClient)this).GetReplyInternal(token, listcmd, false, -1); // no exhaustNoop, but non-blocking
 						if (!reply.Success) {
 							throw new FtpCommandException(reply);
@@ -401,6 +403,9 @@ namespace FluentFTP {
 			catch (FtpCommandException ftpEx) {
 				// Fix for #589 - CompletionCode is null
 				if (ftpEx.CompletionCode == null) {
+					if (retry && !isUseStat && !readCompleted && !IsConnected) {
+						return await GetListingInternal(listcmd, options, false, token);
+					}
 					throw new FtpException(ftpEx.Message + " - Try using FtpListOption.UseStat which might fix this.", ftpEx);
 				}
 				// Some FTP servers throw 550 for empty folders. Absorb these.
@@ -409,9 +414,14 @@ namespace FluentFTP {
 				}
 			}
 			catch (IOException ioEx) {
+				// A failure collecting the final reply must not replay a completed LIST.
+				if (readCompleted) {
+					throw;
+				}
+
 				// Some FTP servers forcibly close the connection, we absorb these errors,
 				// unless we have lost the control connection itself
-				if (!m_stream.IsConnected) {
+				if (!IsConnected) {
 					if (retry) {
 						// retry once more, but do not go into a infinite recursion loop here
 						// note: this will cause an automatic reconnect in Execute(...)

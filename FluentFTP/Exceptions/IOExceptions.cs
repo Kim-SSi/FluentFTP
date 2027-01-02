@@ -1,4 +1,5 @@
-﻿using System.IO;
+﻿using System;
+using System.IO;
 using System.Net.Sockets;
 using FluentFTP.Client.Modules;
 using FluentFTP.Helpers;
@@ -8,6 +9,12 @@ namespace FluentFTP.Exceptions {
 	/// Extension methods related to FTP tasks
 	/// </summary>
 	public static class IOExceptions {
+
+		// NetworkStream can wrap a receive timeout in an IOException.
+		internal static bool IsSocketTimeout(this Exception ex) {
+			return ex is TimeoutException ||
+				(ex is IOException && ex.InnerException is SocketException socket && socket.SocketErrorCode == SocketError.TimedOut);
+		}
 
 		/// <summary>
 		/// Check if operation can resume after <see cref="IOException"/>.
