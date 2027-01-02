@@ -70,7 +70,18 @@ namespace FluentFTP {
 			try {
 				// #887: suppress a proxy restart at a known EOF. Unknown SIZE still needs REST.
 				if (IsProxy()) {
-					var length = GetFileSize(LastStreamPath);
+					var type = Status.CurrentDataType;
+					var length = type == FtpDataType.ASCII && Status.FileSizeASCIINotSupported
+						? -1 : GetFileSize(LastStreamPath);
+					if (Status.CurrentDataType != type) {
+						SetDataType(type);
+					}
+					if (type == FtpDataType.ASCII && Status.FileSizeASCIINotSupported) {
+						length = -1;
+					}
+					if (length > 0) {
+						stream.SetLength(length);
+					}
 					if (length >= 0 && restart >= length) {
 						if (m_proxyRestartRequired) {
 							throw new EndOfStreamException("Cannot resume a proxy download at or beyond the reported end of the file.");
