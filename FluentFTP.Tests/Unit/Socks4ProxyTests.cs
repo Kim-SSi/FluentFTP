@@ -16,6 +16,7 @@ namespace FluentFTP.Tests.Unit {
 	public class Socks4ProxyTests {
 		private const int ControlPort = 2121;
 		private const string HostName = "ftp.invalid";
+		private static readonly byte[] Reply = { 0, 90, 0x30, 0x39, 127, 0, 0, 1 };
 
 		private static BaseFtpClient CreateClient(TcpListener listener, bool asyncClient, bool socks4a) {
 			var profile = new FtpProxyProfile {
@@ -51,6 +52,74 @@ namespace FluentFTP.Tests.Unit {
 			// The success path already awaited the peer. On failure, preserve the original assertion.
 			if (!peer.IsCompletedSuccessfully) {
 				await Record.ExceptionAsync(() => peer);
+			}
+		}
+
+		[Theory]
+		[InlineData(false)]
+		[InlineData(true)]
+		public async Task DataConnectionUsesPassivePort(bool asyncClient) {
+			using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+			var token = deadline.Token;
+			var listener = new TcpListener(IPAddress.Loopback, 0);
+			listener.Start();
+			using var client = CreateClient(listener, asyncClient, false);
+			var server = Task.Run(() => Serve(listener, false, token));
+			try {
+				if (client is AsyncFtpClient ac) {
+					await ac.Connect(token);
+					await Assert.ThrowsAsync<FtpProxyException>(() => ac.OpenRead("/file", token: token));
+					Assert.Equal("257", (await ac.Execute("PWD", token)).Code);
+				}
+				else {
+					var sc = (FtpClient)client;
+					sc.Connect();
+					Assert.Throws<FtpProxyException>(() => sc.OpenRead("/file"));
+					Assert.Equal("257", sc.Execute("PWD").Code);
+				}
+				await server;
+			}
+			finally {
+				await StopPeer(listener, deadline, server);
+			}
+		}
+
+		private static async Task Serve(TcpListener listener, bool socks4a, CancellationToken token) {
+			using var control = new NetworkStream(await listener.AcceptSocketAsync(token), true);
+			await CheckRequest(control, ControlPort, socks4a, token);
+			// A single write can carry both the proxy reply and the FTP greeting.
+			await control.WriteAsync(Reply.Concat(Encoding.ASCII.GetBytes("220 Ready\r\n")).ToArray(), token);
+			using var reader = new StreamReader(control, Encoding.ASCII);
+			using var writer = new StreamWriter(control, Encoding.ASCII) { NewLine = "\r\n", AutoFlush = true };
+			NetworkStream? data = null;
+			try {
+				while (await reader.ReadLineAsync(token) is string command) {
+					var op = command.Split(' ')[0];
+					switch (op) {
+						case "EPSV":
+							await writer.WriteLineAsync("229 Entering Extended Passive Mode (|||12345|)");
+							data = new NetworkStream(await listener.AcceptSocketAsync(token), true);
+							await CheckRequest(data, 12345, socks4a, token);
+							await data.WriteAsync(new byte[] { 0, 91, 0, 0, 0, 0, 0, 0 }, token);
+							Assert.Equal("PWD", await reader.ReadLineAsync(token)); // No RETR after rejection.
+							await writer.WriteLineAsync("257 \"/\"");
+							return;
+						default:
+							await writer.WriteLineAsync(op switch {
+								"USER" => "331 Password",
+								"PASS" => "230 Logged in",
+								"SYST" => "215 UNIX Type: L8",
+								"PWD" => "257 \"/\"",
+								"FEAT" => "211-Features\r\n SIZE\r\n211 End",
+								"SIZE" => "213 16",
+								_ => "200 OK"
+							});
+							break;
+					}
+				}
+			}
+			finally {
+				data?.Dispose();
 			}
 		}
 
