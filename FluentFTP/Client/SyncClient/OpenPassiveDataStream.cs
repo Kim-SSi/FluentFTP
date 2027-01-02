@@ -148,11 +148,17 @@ namespace FluentFTP {
 			stream.CommandStatus = reply;
 
 			if (reply.Success) {
-				// Activating encryption needs to take place after the command is executed
-				if (Config.DataConnectionEncryption && Config.EncryptionMode != FtpEncryptionMode.None && !Status.ConnectionFTPSFailure) {
-					stream.ActivateEncryption(m_host,
-						Config.ClientCertificates.Count > 0 ? Config.ClientCertificates : null,
-						Config.SslProtocols);
+				try {
+					// Activating encryption needs to take place after the command is executed
+					if (Config.DataConnectionEncryption && Config.EncryptionMode != FtpEncryptionMode.None && !Status.ConnectionFTPSFailure) {
+						stream.ActivateEncryption(m_host,
+							Config.ClientCertificates.Count > 0 ? Config.ClientCertificates : null,
+							Config.SslProtocols);
+					}
+				}
+				catch {
+					AbandonTransfer(stream);
+					throw;
 				}
 			}
 			else {

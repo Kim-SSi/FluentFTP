@@ -30,12 +30,7 @@ namespace FluentFTP {
 			}
 
 			StartListeningOnPort(stream);
-#if NETSTANDARD || NET5_0_OR_GREATER
 			var args = stream.BeginAccept();
-#endif
-#if NETFRAMEWORK
-			var ar = stream.BeginAccept(null, null);
-#endif
 
 			if (type is FtpDataConnectionType.EPRT or FtpDataConnectionType.AutoActive) {
 				var ipver = 0;
@@ -94,35 +89,26 @@ namespace FluentFTP {
 			// when the stream is closed so always set it
 			// otherwise things can get out of sync.
 			stream.CommandStatus = reply;
+			try {
+				stream.EndAccept(args, Config.DataConnectionConnectTimeout);
+				stream.ConnectionState = FtpConnectionState.Connected;
 
-#if NETSTANDARD || NET5_0_OR_GREATER
-			stream.EndAccept(args, Config.DataConnectionConnectTimeout);
-#endif
-#if NETFRAMEWORK
-			ar.AsyncWaitHandle.WaitOne(Config.DataConnectionConnectTimeout);
-			if (Type.GetType("Mono.Runtime") == null) {
-				ar.AsyncWaitHandle.Close(); // See issue #648 this needs to be commented out for MONO
+				if (Config.DataConnectionEncryption && Config.EncryptionMode != FtpEncryptionMode.None && !Status.ConnectionFTPSFailure) {
+					stream.ActivateEncryption(m_host,
+						Config.ClientCertificates.Count > 0 ? Config.ClientCertificates : null,
+						Config.SslProtocols);
+				}
+
+				stream.SetSocketOption(SocketOptionLevel.Socket, SocketOptionName.KeepAlive, Config.SocketKeepAlive);
+				stream.ReadTimeout = Config.DataConnectionReadTimeout;
+				stream.WriteTimeout = Config.DataConnectionWriteTimeout;
+
+				return stream;
 			}
-			if (!ar.IsCompleted) {
-				stream.Close();
-				throw new TimeoutException("Timed out waiting for the server to connect to the active data socket.");
+			catch {
+				AbandonTransfer(stream);
+				throw;
 			}
-
-			stream.EndAccept(ar);
-#endif
-			stream.ConnectionState = FtpConnectionState.Connected;
-
-			if (Config.DataConnectionEncryption && Config.EncryptionMode != FtpEncryptionMode.None && !Status.ConnectionFTPSFailure) {
-				stream.ActivateEncryption(m_host,
-					Config.ClientCertificates.Count > 0 ? Config.ClientCertificates : null,
-					Config.SslProtocols);
-			}
-
-			stream.SetSocketOption(SocketOptionLevel.Socket, SocketOptionName.KeepAlive, Config.SocketKeepAlive);
-			stream.ReadTimeout = Config.DataConnectionReadTimeout;
-			stream.WriteTimeout = Config.DataConnectionWriteTimeout;
-
-			return stream;
 		}
 
 	}

@@ -53,7 +53,7 @@ namespace FluentFTP {
 					Log(FtpTraceLevel.Verbose, "-----------------------------------------");
 				}
 			}
-			catch (AuthenticationException) {
+			catch (AuthenticationException) when (IsConnected && !Status.NoopDaemonCmdMode) {
 				FtpReply reply = await ((IInternalFtpClient)this).GetReplyInternal(token, "NLST " + path, false, -1); // no exhaustNoop, but non-blocking
 				if (!reply.Success) {
 					throw new FtpCommandException(reply);

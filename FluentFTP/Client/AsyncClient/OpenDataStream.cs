@@ -25,39 +25,55 @@ namespace FluentFTP {
 
 			LogFunction(nameof(OpenDataStreamAsync), new object[] { command, restart });
 
-			// The PORT and PASV commands do not work with IPv6 so
-			// if either one of those types are set change them
-			// to EPSV or EPRT appropriately.
-			if (m_stream.LocalEndPoint.AddressFamily == AddressFamily.InterNetworkV6) {
-				switch (type) {
-					case FtpDataConnectionType.PORT:
-						type = FtpDataConnectionType.EPRT;
-						Log(FtpTraceLevel.Info, "Changed data connection type to EPRT because we are connected with IPv6.");
-						break;
+			// A custom range size lookup can open its own listing stream.
+			var wasOpeningDataStream = OpeningDataStream;
+			OpeningDataStream = true;
+			try {
+				if (!IsConnected) {
+					if (Config.SelfConnectMode == FtpSelfConnectMode.Never ||
+						(Status.ConnectCount == 0 && Config.SelfConnectMode == FtpSelfConnectMode.OnConnectionLost)) {
+						throw new FtpException("A " + (Status.ConnectCount == 0 ? "C" : "Rec") + "onnect needed but forbidden by the client config (\"SelfConnectMode\")");
+					}
+					await Connect(true, token);
+				}
 
+				// The PORT and PASV commands do not work with IPv6 so
+				// if either one of those types are set change them
+				// to EPSV or EPRT appropriately.
+				if (m_stream.LocalEndPoint.AddressFamily == AddressFamily.InterNetworkV6) {
+					switch (type) {
+						case FtpDataConnectionType.PORT:
+							type = FtpDataConnectionType.EPRT;
+							Log(FtpTraceLevel.Info, "Changed data connection type to EPRT because we are connected with IPv6.");
+							break;
+
+						case FtpDataConnectionType.PASV:
+						case FtpDataConnectionType.PASVEX:
+						case FtpDataConnectionType.PASVUSE:
+							type = FtpDataConnectionType.EPSV;
+							Log(FtpTraceLevel.Info, "Changed data connection type to EPSV because we are connected with IPv6.");
+							break;
+					}
+				}
+
+				switch (type) {
+					case FtpDataConnectionType.AutoPassive:
+					case FtpDataConnectionType.EPSV:
 					case FtpDataConnectionType.PASV:
 					case FtpDataConnectionType.PASVEX:
 					case FtpDataConnectionType.PASVUSE:
-						type = FtpDataConnectionType.EPSV;
-						Log(FtpTraceLevel.Info, "Changed data connection type to EPSV because we are connected with IPv6.");
+						stream = await OpenPassiveDataStreamAsync(type, command, restart, token);
+						break;
+
+					case FtpDataConnectionType.AutoActive:
+					case FtpDataConnectionType.EPRT:
+					case FtpDataConnectionType.PORT:
+						stream = await OpenActiveDataStreamAsync(type, command, restart, token);
 						break;
 				}
 			}
-
-			switch (type) {
-				case FtpDataConnectionType.AutoPassive:
-				case FtpDataConnectionType.EPSV:
-				case FtpDataConnectionType.PASV:
-				case FtpDataConnectionType.PASVEX:
-				case FtpDataConnectionType.PASVUSE:
-					stream = await OpenPassiveDataStreamAsync(type, command, restart, token);
-					break;
-
-				case FtpDataConnectionType.AutoActive:
-				case FtpDataConnectionType.EPRT:
-				case FtpDataConnectionType.PORT:
-					stream = await OpenActiveDataStreamAsync(type, command, restart, token);
-					break;
+			finally {
+				OpeningDataStream = wasOpeningDataStream;
 			}
 
 			if (stream == null) {
